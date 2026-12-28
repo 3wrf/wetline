@@ -1,0 +1,39 @@
+{
+  "name": "wetline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Online 3D racing. Every car is free and unlocked.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c yellow,cyan \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:client": "vite",
+    "dev:server": "tsx watch server/src/index.ts",
+    "build": "concurrently -n client,server \"npm:build:client\" \"npm:build:server\"",
+    "build:client": "vite build",
+    "build:server": "esbuild server/src/index.ts --bundle --platform=node --format=esm --target=node22 --external:ws --outfile=dist/server/index.js",
+    "start": "node dist/server/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "laps": "tsx scripts/laps.ts",
+    "bots": "tsx scripts/botRaces.ts",
+    "check": "concurrently -n types,tests \"npm:typecheck\" \"npm:test\""
+  },
+  "dependencies": {
+    "@fontsource/saira": "^6.0.1",
+    "@fontsource/saira-condensed": "^6.0.1",
+    "three": "^0.188.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
+    "@types/ws": "^8.18.2",
+    "concurrently": "^10.1.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

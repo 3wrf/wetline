@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Online 3D racing in the wet. Every car is free." />
+    <title>Wetline</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <canvas id="view" aria-label="Race view"></canvas>
+    <div id="hud" hidden></div>
+    <div id="loading" role="status"><b>Wetline</b><i></i><span>Loading circuits and skies</span></div>
+    <main id="ui"></main>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

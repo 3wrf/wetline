@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+.env
+.DS_Store
+# Raw downloads; scripts/fetchAssets.mjs brings them back. What the game uses is in client/public.
+assets-src/*
+!assets-src/CREDITS.md
