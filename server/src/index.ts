@@ -22,7 +22,7 @@ function storage() {
   pool.on('error', (e) => console.warn('Database connection closed:', e.message));
   return postgresBackend(pool);
 }
-const s = await startServer({ port, staticDir, storage: storage(), admin: adminKey(process.env, join(home, 'owner.json')) });
+const s = await startServer({ port, staticDir, storage: storage(), admin: adminKey(process.env, join(home, 'owner.json')), owner: process.env.ADMIN_USER });
 console.log(`Wetline server on http://localhost:${s.port}`);
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void s.close().then(() => process.exit(0)));

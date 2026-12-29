@@ -15,7 +15,6 @@ services:
       # Fill these in on the site, never here. See README, Hosting.
       - key: DATABASE_URL
         sync: false
-      - key: ADMIN_PATH
-        sync: false
-      - key: ADMIN_PASSWORD
+      # The username whose account gets the Admin button. Sign up with it before setting it here.
+      - key: ADMIN_USER
         sync: false

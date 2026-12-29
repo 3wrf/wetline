@@ -40,6 +40,8 @@ aside form{display:grid;gap:.4rem}.line{display:flex;gap:.4rem;flex-wrap:wrap}.l
   const ask = async (what, body) => {
     const r = await fetch(base + '/' + what, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
     const j = await r.json().catch(() => ({}));
+    // Logged out of the game elsewhere: the page is no longer theirs to see.
+    if (r.status === 404 && base === '/office') location.href = '/';
     if (r.status === 401 && what !== 'in') lock();
     if (!r.ok) throw new Error(j.error || 'The server did not answer.');
     return j;
@@ -118,7 +120,9 @@ aside form{display:grid;gap:.4rem}.line{display:flex;gap:.4rem;flex-wrap:wrap}.l
   }
 
   $('#door form').onsubmit = async (e) => { e.preventDefault(); const i = $('#door input'), no = $('#door .no'); no.textContent = ''; try { await ask('in', { password: i.value }); i.value = ''; await begin(); } catch (x) { no.textContent = x.message; } };
-  $('#out').onclick = async () => { await ask('out').catch(() => {}); lock(); };
+  const own = base === '/office';
+  if (own) $('#out').textContent = 'Back to the game';
+  $('#out').onclick = async () => { if (own) return void (location.href = '/'); await ask('out').catch(() => {}); lock(); };
   void begin();
 })();
 </script></body></html>`;

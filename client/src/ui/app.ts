@@ -199,7 +199,8 @@ export class App {
         nav('Online', 'online', () => this.go('online'), 'Log in to drive with friends.'),
         nav('Garage', 'garage', () => this.openGarage()),
         nav('Settings', 'settings', () => this.go('settings')),
-        nav('Having an issue?', 'feedback', () => this.askFeedback())),
+        nav('Having an issue?', 'feedback', () => this.askFeedback()),
+        this.account.me?.office && nav('Admin', 'key', () => void (location.href = this.account.me!.office!))),
       h('div', { className: 'keys' }, key('Drive', 'W', 'A', 'S', 'D'), key('Boost', 'Shift'), key('Handbrake', 'Space'), key('View', 'C'), key('Back on road', 'R'), key('Music', 'M'))));
   }
 

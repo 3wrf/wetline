@@ -143,6 +143,21 @@ describe('the owner page', () => {
     expect((await (await post('/api/beat', {}, mine)).json() as { me: unknown }).me).toBeNull();
     d = await act({ do: 'erase', id: 'cleo' }); expect(d.players).toHaveLength(0);
   });
+  it('opens for the owner account alone', async () => {
+    const t = await startServer({ port: 0, owner: 'Boss' }), at = `http://localhost:${t.port}`;
+    const send = (path: string, body: object, cookie = '') => fetch(at + path, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body) });
+    const join = async (name: string) => { const r = await send('/api/signup', { name, password: 'test-pass-4' }); return { jar: r.headers.get('set-cookie')!.split(';')[0]!, me: ((await r.json()) as { me: { office?: string } }).me }; };
+    const other = await join('Other'), boss = await join('boss'), get = async (jar: string) => (await fetch(`${at}/office`, { headers: { cookie: jar } })).text();
+    expect(boss.me.office).toBe('/office'); expect(other.me).not.toHaveProperty('office');
+    expect(await (await fetch(`${at}/api/player/boss`)).text()).not.toContain('office');
+    expect(await get(boss.jar)).toContain('Office'); expect(await get(other.jar)).not.toContain('Office'); expect(await get('')).not.toContain('Office');
+    for (const jar of ['', other.jar]) for (const what of ['data', 'do', 'in']) expect((await send(`/office/${what}`, { do: 'give', id: 'other', value: 9, password: '' }, jar)).status).toBe(404);
+    expect((await send('/office/do', { do: 'give', id: 'other', value: 9 }, boss.jar)).status).toBe(200); expect(t.accounts.player('other')!.money).toBe(9);
+    for (const what of ['erase', 'ban']) expect((await send('/office/do', { do: what, id: 'boss' }, boss.jar)).status).toBe(400);
+    await send('/api/logout', {}, boss.jar); expect((await send('/office/data', {}, boss.jar)).status).toBe(404);
+    await t.close();
+    const none = await startServer({ port: 0 }); const r = await fetch(`http://localhost:${none.port}/office`); expect(await r.text()).not.toContain('Office'); await none.close();
+  });
   it('refuses requests from other sites', async () => {
     expect((await fetch(`${url}/api/logout`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status).toBe(403);
     expect((await fetch(`${url}/api/logout`, { method: 'POST', headers: { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' }, body: '{}' })).status).toBe(403);

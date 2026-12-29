@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { climb, levelXp, MAX_LEVEL } from '../../shared/src/career/career.ts';
 import { clamp } from '../../shared/src/math.ts';
-import { Limiter, plain, Refusal, type Accounts } from './accounts.ts';
+import { Limiter, plain, Refusal, type Accounts, type Player } from './accounts.ts';
 import { ADMIN_PAGE } from './adminPage.ts';
-import { body, cookie, fail, ipOf, reply, secure } from './api.ts';
+import { body, cookie, COOKIE as PLAYER, fail, ipOf, reply, secure } from './api.ts';
 import type { Lobby } from './lobby.ts';
 
 export interface AdminKey { path: string; password: string }
@@ -24,9 +24,12 @@ export function adminKey(env: NodeJS.ProcessEnv, file: string): AdminKey | null 
   return null;
 }
 
+/** Where the owner's own account finds the page. */
+export const OFFICE = 'office';
+
 /**
- * The owner's page. Its address is a secret and any other address gives the ordinary game page, so there is
- * nothing to find; the password still stands behind it. Nothing in the game's own code refers to it.
+ * The owner's page. The owner's game account opens it at /office; to everyone else that address, like any other
+ * wrong one, gives the ordinary game page. The secret address with its own password is a second way in, if one is set.
  */
 export class Admin {
   private readonly sessions = new Map<string, number>();
@@ -36,24 +39,24 @@ export class Admin {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
-    const [first = '', ...rest] = path.slice(1).split('/');
-    if (!this.key || !same(first, this.key.path)) return false;
-    const what = rest.join('/');
+    const [first = '', ...rest] = path.slice(1).split('/'), what = rest.join('/');
+    const owner = first === OFFICE && this.a.isOwner(this.a.who(cookie(req, PLAYER)));
+    if (!owner && (!this.key || !same(first, this.key.path))) return false;
     try {
       if (req.method === 'GET' && what === '') {
         const nonce = randomBytes(12).toString('base64');
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff',
           'content-security-policy': `default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-        }).end(ADMIN_PAGE.replaceAll('__NONCE__', nonce).replaceAll('__BASE__', `/${this.key.path}`));
+        }).end(ADMIN_PAGE.replaceAll('__NONCE__', nonce).replaceAll('__BASE__', `/${first}`));
         return true;
       }
       if (req.method !== 'POST') return false;
       const b = await body(req);
-      if (what === 'in') this.enter(req, res, b);
+      if (what === 'in' && !owner) this.enter(req, res, b);
       else {
         const t = cookie(req, COOKIE) ?? '', until = this.sessions.get(t) ?? 0;
-        if (until < this.now()) { this.sessions.delete(t); throw new Refusal('Enter the password again.', 401); }
+        if (!owner && until < this.now()) { this.sessions.delete(t); throw new Refusal('Enter the password again.', 401); }
         if (what === 'out') { this.sessions.delete(t); reply(res, 200, {}); }
         else if (what === 'data') reply(res, 200, this.data());
         else if (what === 'do') reply(res, 200, await this.act(b));
@@ -84,6 +87,9 @@ export class Admin {
     };
   }
 
+  /** Deleting the owner's account would let anyone sign up under its name and get in. */
+  private spare(p: Player) { if (this.a.isOwner(p)) throw new Refusal('This is your own account.'); }
+
   private async act(b: Record<string, unknown>) {
     const { a } = this, num = (v: unknown) => { const n = Number(v); if (v === '' || v === null || !Number.isFinite(n)) throw new Refusal('That needs a number.'); return n; };
     const p = typeof b.id === 'string' ? a.player(b.id) : undefined, who = () => { if (!p) throw new Refusal('That player no longer exists.', 404); return p; };
@@ -98,9 +104,9 @@ export class Admin {
       case 'everyone': { const t = plain(b.text, 500); if (!t) throw new Refusal('Write a message first.'); for (const q of a.players()) a.notify(q, 'News from the Wetline team', t); break; }
       case 'password': await a.setPassword(who(), b.value); who().sessions = []; a.save(who()); break;
       case 'picture': a.setPhoto(who(), null); break;
-      case 'ban': a.ban(who(), true); break;
+      case 'ban': this.spare(who()); a.ban(who(), true); break;
       case 'unban': a.ban(who(), false); break;
-      case 'erase': a.erase(who()); break;
+      case 'erase': this.spare(who()); a.erase(who()); break;
       case 'read': a.read(String(b.id), plain(b.text, 500)); break;
       case 'drop': a.store.remove('feedback', String(b.id)); break;
       case 'close': this.lobby.shut(String(b.id)); break;

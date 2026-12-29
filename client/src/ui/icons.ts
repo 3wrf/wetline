@@ -7,6 +7,7 @@ const PATHS = {
   settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/>',
   feedback: '<path d="M4 4.5h16v12h-8.5L7 20.5v-4H4z"/><path d="M12 7.6v3.8M12 13.4v.4"/>',
   lock: '<rect x="5" y="11" width="14" height="9.5" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M16 7l3 3M13.5 9.5l2 2"/>',
   level: '<path d="m5 13 7-7 7 7M5 19l7-7 7 7"/>',
   coin: '<circle cx="12" cy="12" r="8.6"/><path d="M15.2 8.9a4.4 4.4 0 1 0 0 6.2"/>',
 } as const;

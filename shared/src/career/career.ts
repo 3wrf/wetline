@@ -50,7 +50,7 @@ export type Showcase = Pick<Profile, 'car' | 'build'>;
 /** A driver's public page. */
 export interface PublicPage extends Card { xp: number; races: number; wins: number; podiums: number; onlineWins: number; playMs: number; since: number; showcase: (Showcase | null)[] }
 /** What the signed-in driver knows about themself. */
-export interface Me extends PublicPage { money: number; garage: { at: number; car: string; builds: Record<string, unknown> } | null }
+export interface Me extends PublicPage { /** Only the owner is told where their page is. */ office?: string; money: number; garage: { at: number; car: string; builds: Record<string, unknown> } | null }
 export interface Notice { id: string; at: number; title: string; text: string }
 export const SHOWCASE_SLOTS = 3;
 export const NAME_RULE = /^[\p{L}\p{N}_-]{3,16}$/u;

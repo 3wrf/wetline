@@ -48,14 +48,14 @@ Choose Online, open a room and send the invite link. The host picks the track, l
 ### Accounts on the internet
 
 Accounts live in `data/wetline.json` when the game runs at home. A free host wipes its disk at every restart, so give it a database: make a free
-PostgreSQL one (for example on [neon.tech](https://neon.tech)), then fill in three values under Environment in the Render service.
+PostgreSQL one (for example on [neon.tech](https://neon.tech)), then fill in two values under Environment in the Render service.
 
 | Name | Value |
 | --- | --- |
 | `DATABASE_URL` | The database's connection string |
-| `ADMIN_PATH`, `ADMIN_PASSWORD` | What `npm run owner` prints |
+| `ADMIN_USER` | Your own username in the game. Sign up first, then set it: whoever has that account gets an Admin button in the menu |
 
-Without the last two there is no owner page. Never put any of these in the repository.
+A separate secret address works too: set `ADMIN_PATH` and `ADMIN_PASSWORD` to what `npm run owner` prints. Never put any of these in the repository.
 
 Rooms live in memory, so run a single instance; a restart ends the races in progress.
 

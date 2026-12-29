@@ -22,8 +22,8 @@ const MAX_BACKLOG = 64 * 1024;
 
 export interface RunningServer { port: number; lobby: Lobby; accounts: Accounts; close(): Promise<void> }
 
-export function startServer(opts: { port: number; staticDir?: string; storage?: Backend; admin?: AdminKey | null }): Promise<RunningServer> {
-  const lobby = new Lobby(() => Date.now()), store = new Store(opts.storage ?? memoryBackend()), accounts = new Accounts(store), admin = new Admin(opts.admin ?? null, accounts, lobby);
+export function startServer(opts: { port: number; staticDir?: string; storage?: Backend; admin?: AdminKey | null; owner?: string }): Promise<RunningServer> {
+  const lobby = new Lobby(() => Date.now()), store = new Store(opts.storage ?? memoryBackend()), accounts = new Accounts(store, Date.now, opts.owner), admin = new Admin(opts.admin ?? null, accounts, lobby);
   const lines = new Set<Line>(), hangUp = (which: (l: Line) => boolean) => { for (const l of [...lines]) if (which(l)) l.close(); };
   accounts.onShut = (id) => hangUp((l) => l.player === id);
   lobby.onShut = (room) => hangUp((l) => l.room === room);

@@ -15,6 +15,7 @@ export default defineConfig({
     proxy: {
       '/ws': { target: `ws://localhost:${serverPort}`, ws: true },
       '/api': { target: `http://localhost:${serverPort}` },
+      '/office': { target: `http://localhost:${serverPort}` },
     },
   },
   build: { outDir: '../dist/client', emptyOutDir: true, chunkSizeWarningLimit: 1200 },

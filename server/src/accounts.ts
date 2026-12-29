@@ -60,7 +60,12 @@ export class Accounts {
   /** A player was banned or removed: whoever holds their connection should close it. */
   onShut: (id: string) => void = () => {};
 
-  constructor(readonly store: Store, private readonly now: () => number = Date.now) {
+  /** The username whose account opens the owner's page, set on the host and never by the game. */
+  private readonly owner: string;
+  isOwner(p: Player | null) { return !!p && !!this.owner && p.id === this.owner; }
+
+  constructor(readonly store: Store, private readonly now: () => number = Date.now, owner = '') {
+    this.owner = nameKey(owner.trim());
     this.failsByIp = new Limiter(20, 10 * 60_000, now); this.failsByName = new Limiter(10, 10 * 60_000, now);
     this.signups = new Limiter(10, 60 * 60_000, now); this.letters = new Limiter(6, 10 * 60_000, now);
     store.onLoad = (kind, id) => { if (kind === 'player') this.index(id); };
@@ -151,7 +156,7 @@ export class Accounts {
 
   card(p: Player): Card { return { id: p.id, name: p.name, level: levelOf(p.xp), look: p.look, photo: p.photo }; }
   page(p: Player): PublicPage { return { ...this.card(p), xp: p.xp, races: p.races, wins: p.wins, podiums: p.podiums, onlineWins: p.onlineWins, playMs: p.playMs, since: p.created, showcase: p.showcase }; }
-  me(p: Player): Me { return { ...this.page(p), money: p.money, garage: p.garage }; }
+  me(p: Player): Me { return { ...this.page(p), money: p.money, garage: p.garage, ...(this.isOwner(p) && { office: '/office' }) }; }
 
   dress(p: Player, b: { look?: unknown; showcase?: unknown; garage?: unknown }) {
     if (b.look && typeof b.look === 'object') {
