@@ -26,6 +26,10 @@ export function startServer(opts: { port: number; staticDir?: string; storage?: 
   const lobby = new Lobby(() => Date.now()), store = new Store(opts.storage ?? memoryBackend()), accounts = new Accounts(store, Date.now, opts.owner), admin = new Admin(opts.admin ?? null, accounts, lobby);
   const lines = new Set<Line>(), hangUp = (which: (l: Line) => boolean) => { for (const l of [...lines]) if (which(l)) l.close(); };
   accounts.onShut = (id) => hangUp((l) => l.player === id);
+  accounts.roomOf = (id) => {
+    for (const l of lines) if (l.player === id && l.room) return { code: l.room.code, track: l.room.config.track, full: l.room.full, racing: l.room.phase === 'racing' };
+    return null;
+  };
   lobby.onShut = (room) => hangUp((l) => l.room === room);
   void store.open();
   const http = createServer((req, res) => void (async () => {
@@ -100,6 +104,7 @@ function connect(ws: WebSocket & { alive?: boolean }, lobby: Lobby, accounts: Ac
       snapshot: (s) => { if (ws.readyState === ws.OPEN && ws.bufferedAmount < MAX_BACKLOG) ws.send(encodeSnapshot(s)); },
     }, profile, accounts.card(me));
     line.id = id;
+    accounts.arrived(player!, r.code);
   };
 
   ws.on('close', () => { leave(); lines.delete(line); });

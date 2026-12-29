@@ -1,7 +1,7 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import {
-  climb, DEFAULT_LOOK, EMBLEMS, FEEDBACK_KINDS, levelOf, MAX_XP, NAME_RULE, PASSWORD_MIN, reward, SHOWCASE_SLOTS,
-  type Card, type FeedbackKind, type Look, type Me, type Notice, type PublicPage, type Reward, type Showcase, type SoloRace,
+  climb, DEFAULT_LOOK, EMBLEMS, FEEDBACK_KINDS, levelOf, MAX_FRIENDS, MAX_XP, NAME_RULE, PASSWORD_MIN, reward, SHOWCASE_SLOTS,
+  type Card, type Circle, type FeedbackKind, type Friend, type Look, type Me, type Notice, type PublicPage, type Reward, type Showcase, type SoloRace,
 } from '../../shared/src/career/career.ts';
 import { MAX_PLAYERS } from '../../shared/src/constants.ts';
 import { clamp } from '../../shared/src/math.ts';
@@ -17,6 +17,8 @@ export interface Player {
   created: number; seen: number; playMs: number;
   xp: number; money: number; races: number; wins: number; podiums: number; onlineWins: number;
   look: Look; photo: number; showcase: (Showcase | null)[]; garage: Me['garage']; notices: Notice[]; banned: boolean;
+  /** Ids of friends, of those who asked, and of those this player asked. Missing on accounts older than friends. */
+  friends?: string[]; asks?: string[]; sent?: string[];
 }
 export interface Feedback { id: string; at: number; kind: FeedbackKind; text: string; player: string | null; guest: string; name: string; where: string; seenAt: number; reply: string; /** A guest has been told it was read. */ told: boolean }
 interface Photo { id: string; type: string; data: string }
@@ -27,6 +29,7 @@ export class Refusal extends Error { constructor(message: string, readonly statu
 
 const SESSION_MS = 90 * 86_400_000;
 const ONLINE_MS = 80_000;
+const INVITE_MS = 5 * 60_000;
 export const HERE = ['Menu', 'Race', 'Free ride', 'Online', 'Garage', 'Away'] as const;
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const uid = () => randomBytes(9).toString('base64url');
@@ -56,7 +59,10 @@ export class Accounts {
   readonly here = new Map<string, Presence>();
   private readonly tokens = new Map<string, string>();
   private readonly tickets = new Map<string, { player: string; race: SoloRace; at: number }>();
-  private readonly failsByIp: Limiter; private readonly failsByName: Limiter; private readonly signups: Limiter; private readonly letters: Limiter;
+  private readonly failsByIp: Limiter; private readonly failsByName: Limiter; private readonly signups: Limiter; private readonly letters: Limiter; private readonly asking: Limiter; private readonly calling: Limiter;
+  private readonly invites = new Map<string, { id: string; from: string; code: string; at: number }[]>();
+  /** The online room a player sits in. The race server knows. */
+  roomOf: (id: string) => Friend['room'] = () => null;
   /** A player was banned or removed: whoever holds their connection should close it. */
   onShut: (id: string) => void = () => {};
 
@@ -68,6 +74,7 @@ export class Accounts {
     this.owner = nameKey(owner.trim());
     this.failsByIp = new Limiter(20, 10 * 60_000, now); this.failsByName = new Limiter(10, 10 * 60_000, now);
     this.signups = new Limiter(10, 60 * 60_000, now); this.letters = new Limiter(6, 10 * 60_000, now);
+    this.asking = new Limiter(30, 10 * 60_000, now); this.calling = new Limiter(40, 10 * 60_000, now);
     store.onLoad = (kind, id) => { if (kind === 'player') this.index(id); };
   }
   private index(id: string) { const p = this.player(id); for (const [h, who] of this.tokens) if (who === id) this.tokens.delete(h); for (const s of p?.sessions ?? []) this.tokens.set(s.h, id); }
@@ -234,6 +241,60 @@ export class Accounts {
   online() { const from = this.now() - ONLINE_MS; for (const [k, v] of this.here) if (v.last < from) this.here.delete(k); return [...this.here.values()].sort((a, b) => a.since - b.since); }
   leave(p: Player | null, guest: string) { this.here.delete(p ? p.id : `?${guest}`); }
 
+  // --- Friends ---------------------------------------------------------------
+
+  private known(ids: string[] = []) { return ids.map((i) => this.player(i)).filter((q): q is Player => !!q && !q.banned); }
+  circle(p: Player): Circle {
+    const here = new Map(this.online().map((x) => [x.player, x.where])), room = new Map<string, Friend['room']>();
+    const friends = this.known(p.friends).map((q): Friend => { const r = this.roomOf(q.id); room.set(q.id, r); return { ...this.card(q), here: r ? 'Online' : (here.get(q.id) ?? ''), seen: q.seen, room: r }; });
+    // A call to a room lasts while the caller is still sitting in it.
+    const calls = (this.invites.get(p.id) ?? []).filter((i) => i.at > this.now() - INVITE_MS && room.get(i.from)?.code === i.code);
+    if (calls.length) this.invites.set(p.id, calls); else this.invites.delete(p.id);
+    return {
+      friends: friends.sort((a, b) => Number(!!b.here) - Number(!!a.here) || (a.here ? a.name.localeCompare(b.name) : b.seen - a.seen)),
+      asks: this.known(p.asks).map((q) => this.card(q)), sent: this.known(p.sent).map((q) => this.card(q)),
+      invites: calls.map((i) => ({ id: i.id, from: this.card(this.player(i.from)!), code: i.code, track: room.get(i.from)!.track })),
+    };
+  }
+  /** Forget everything between two players. */
+  private part(p: Player, q: Player) {
+    const cut = (x: Player, id: string) => { for (const k of ['friends', 'asks', 'sent'] as const) if (x[k]?.includes(id)) x[k] = x[k].filter((i) => i !== id); };
+    cut(p, q.id); cut(q, p.id);
+  }
+  /** Ask someone to be friends. If they asked first, that settles it. */
+  befriend(p: Player, name: unknown) {
+    this.open();
+    const q = this.player(typeof name === 'string' ? nameKey(name.trim()).slice(0, 40) : '');
+    if (this.asking.blocked(p.id)) throw new Refusal('That was a lot of requests. Try again in ten minutes.', 429);
+    this.asking.hit(p.id);
+    if (!q || q.banned) throw new Refusal('There is no driver with that name. Check the spelling.', 404);
+    if (q === p) throw new Refusal('That is you.');
+    if (p.friends?.includes(q.id)) throw new Refusal(`${q.name} is already your friend.`, 409);
+    if (p.sent?.includes(q.id)) throw new Refusal(`${q.name} has not answered yet.`, 409);
+    if ((p.friends?.length ?? 0) + (p.sent?.length ?? 0) >= MAX_FRIENDS) throw new Refusal('Your friend list is full.');
+    if ((q.friends?.length ?? 0) >= MAX_FRIENDS || (!p.asks?.includes(q.id) && (q.asks?.length ?? 0) >= MAX_FRIENDS)) throw new Refusal(`${q.name} cannot take more friends right now.`);
+    if (p.asks?.includes(q.id)) { this.part(p, q); (p.friends ??= []).push(q.id); (q.friends ??= []).push(p.id); } else { (p.sent ??= []).push(q.id); (q.asks ??= []).push(p.id); }
+    this.save(p); this.save(q);
+  }
+  /** Turn down a request, take one back, or stop being friends. */
+  unfriend(p: Player, id: unknown) {
+    this.open();
+    const q = typeof id === 'string' ? this.player(id) : undefined;
+    if (!q || q === p) return;
+    this.part(p, q); this.save(p); this.save(q);
+  }
+  /** They came: those calls are answered. */
+  arrived(id: string, code: string) { this.invites.set(id, (this.invites.get(id) ?? []).filter((i) => i.code !== code)); }
+  /** Call a friend into the room this player is in. */
+  invite(p: Player, id: unknown) {
+    const room = this.roomOf(p.id), q = typeof id === 'string' && p.friends?.includes(id) ? this.player(id) : undefined;
+    if (!q) throw new Refusal('You can only invite friends.', 403);
+    if (!room) throw new Refusal('Open a room first.');
+    if (this.calling.blocked(p.id)) throw new Refusal('That was a lot of invites. Try again in ten minutes.', 429);
+    this.calling.hit(p.id);
+    this.invites.set(q.id, [...(this.invites.get(q.id) ?? []).filter((i) => i.from !== p.id), { id: uid(), from: p.id, code: room.code, at: this.now() }]);
+  }
+
   // --- Letters to and from the owner -------------------------------------------
 
   notify(p: Player, title: string, text: string) { p.notices = [...p.notices, { id: uid(), at: this.now(), title, text }].slice(-20); this.save(p); }
@@ -275,5 +336,5 @@ export class Accounts {
   setXp(p: Player, xp: number) { p.xp = clamp(Math.round(xp), 0, MAX_XP); this.save(p); return climb(p.xp); }
   setMoney(p: Player, money: number) { p.money = clamp(Math.round(money), 0, 1e12); this.save(p); }
   ban(p: Player, on: boolean) { p.banned = on; if (on) { p.sessions = []; this.index(p.id); this.here.delete(p.id); } this.save(p); if (on) this.onShut(p.id); }
-  erase(p: Player) { this.store.remove('photo', p.id); this.store.remove('player', p.id); this.index(p.id); this.here.delete(p.id); this.onShut(p.id); }
+  erase(p: Player) { for (const q of this.players()) if (q !== p && (q.friends?.includes(p.id) || q.asks?.includes(p.id) || q.sent?.includes(p.id))) { this.part(q, p); this.save(q); } this.invites.delete(p.id); this.store.remove('photo', p.id); this.store.remove('player', p.id); this.index(p.id); this.here.delete(p.id); this.onShut(p.id); }
 }

@@ -101,6 +101,20 @@ describe('accounts', () => {
     a.got(ada, '', [a.notices(ada, '')[0]!.id]); a.got(null, 'guest-one', [g.id]);
     expect(a.notices(ada, '')).toHaveLength(0); expect(a.notices(null, 'guest-one')).toHaveLength(0);
   });
+  it('makes friends only when both want it, and forgets them fully', async () => {
+    const bo = (await a.signUp('Boo', 'test-pass-5', 'ip')).player, cy = (await a.signUp('Cyd', 'test-pass-5', 'ip')).player;
+    a.befriend(bo, ' CYD ');
+    expect(a.circle(bo)).toMatchObject({ friends: [], sent: [{ id: 'cyd' }] }); expect(a.circle(cy)).toMatchObject({ friends: [], asks: [{ id: 'boo' }] });
+    expect(() => a.befriend(bo, 'cyd')).toThrow('not answered'); expect(() => a.befriend(bo, 'boo')).toThrow('you'); expect(() => a.befriend(bo, 'nobody')).toThrow('no driver');
+    a.unfriend(cy, 'boo'); expect(a.circle(bo).sent).toHaveLength(0);
+    a.befriend(bo, 'cyd'); a.befriend(cy, 'boo'); a.beat(cy, '', 'Garage', true);
+    expect(a.circle(bo)).toMatchObject({ friends: [{ id: 'cyd', here: 'Garage', room: null }], asks: [], sent: [] }); expect(a.circle(cy)).toMatchObject({ friends: [{ id: 'boo', here: '' }], asks: [], sent: [] });
+    expect(JSON.stringify(a.circle(bo))).not.toMatch(/salt|hash|sessions|money/);
+    expect(() => a.befriend(cy, 'boo')).toThrow('already'); expect(() => a.invite(bo, 'cyd')).toThrow('Open a room');
+    a.befriend(ada, 'boo'); a.erase(bo);
+    expect(cy.friends).toEqual([]); expect(ada.sent).toEqual([]);
+    await a.signUp('Boo', 'test-pass-6', 'ip'); expect(a.circle(cy).friends).toHaveLength(0);
+  });
   it('accepts only real pictures and known cars', () => {
     expect(() => a.setPhoto(ada, Buffer.from('<svg onload=x>').toString('base64'))).toThrow();
     a.setPhoto(ada, `data:image/png;base64,${Buffer.from('89504e470d0a1a0a0000', 'hex').toString('base64')}`);

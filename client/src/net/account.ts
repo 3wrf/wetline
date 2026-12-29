@@ -1,7 +1,10 @@
-import type { FeedbackKind, Look, Me, Notice, PublicPage, Reward, Showcase, SoloRace } from '@shared/career/career.ts';
+import type { Circle, FeedbackKind, Look, Me, Notice, PublicPage, Reward, Showcase, SoloRace } from '@shared/career/career.ts';
 
 export interface Paid extends Reward { before: number; me: Me }
 const BEAT_MS = 30_000;
+/** How often to ask after friends. Invites should not keep anyone waiting. */
+const FRIENDS_MS = 6_000;
+const ALONE: Circle = { friends: [], asks: [], sent: [], invites: [] };
 
 /** The signed-in driver, or a guest. Talks to the server about everything outside the race itself. */
 export class Account {
@@ -9,6 +12,10 @@ export class Account {
   /** The server has answered at least once. */
   known = false;
   onChange: () => void = () => {};
+  circle = ALONE;
+  onCircle: () => void = () => {};
+  /** In a race nobody looks at the list, so do not fetch it. */
+  busy: () => boolean = () => false;
   onNotices: (n: Notice[]) => void = () => {};
   where: () => string = () => 'Menu';
   private readonly guest: string;
@@ -29,7 +36,22 @@ export class Account {
     try { const r = await fetch('/api/me'); if (r.ok) { this.known = true; this.set(((await r.json()) as { me: Me | null }).me); } } catch { /* playing without the server still works */ }
     this.timer = window.setInterval(() => void this.beat(), BEAT_MS);
     void this.beat();
+    setInterval(() => void this.lookUp(), FRIENDS_MS);
+    addEventListener('visibilitychange', () => void this.lookUp());
   }
+  /** See what friends are doing. */
+  async lookUp() {
+    const as = this.me?.id, turn = this.asked;
+    if (!as || document.hidden || this.busy()) return;
+    try { const r = await fetch('/api/friends'); if (r.ok) { const c = (await r.json()) as Circle; if (as === this.me?.id && turn === this.asked) this.meet(c); } } catch { /* tried again shortly */ }
+  }
+  /** Counts changes made here, so an answer from before one cannot undo it on screen. */
+  private asked = 0;
+  private meet(c: Circle) { const news = JSON.stringify(c) !== JSON.stringify(this.circle); this.circle = c; if (news) this.onCircle(); }
+  private async change(what: string, body: object) { const as = this.me?.id; this.asked++; try { const c = await this.post<Circle>(what, body); if (as === this.me?.id) this.meet(c); } finally { this.asked++; } }
+  befriend(name: string) { return this.change('friends/add', { name }); }
+  unfriend(id: string) { return this.change('friends/remove', { id }); }
+  invite(id: string) { return this.post('friends/invite', { id }); }
   /** Read on this page already, though an answer sent before then may still name them. */
   private readonly read = new Set<string>();
   private async beat() {
@@ -56,7 +78,7 @@ export class Account {
     if (!r.ok) throw new Error(j.error ?? 'The server is not answering. Try again in a moment.');
     return j;
   }
-  set(me: Me | null) { this.me = me; this.onChange(); }
+  set(me: Me | null) { const other = me?.id !== this.me?.id; this.me = me; if (other) this.circle = ALONE; this.onChange(); if (other) void this.lookUp(); }
 
   async enter(how: 'login' | 'signup', name: string, password: string) { this.set((await this.post<{ me: Me }>(how, { name, password })).me); void this.beat(); }
   async leave() { await this.post('logout'); this.set(null); }

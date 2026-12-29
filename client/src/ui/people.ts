@@ -104,7 +104,7 @@ export function passwordDialog(host: Host): Dialog {
     h('div', { className: 'row' }, h('button', { className: 'go', type: 'submit' }, 'Change password'), h('button', { type: 'button', className: 'plain', onclick: () => host.close() }, 'Cancel'))));
 }
 
-export interface ProfileActions { back(): void; show(i: number): void; put(i: number): void; clear(i: number): void; picture(): void; password(): void; leave(): void }
+export interface ProfileActions { back(): void; show(i: number): void; put(i: number): void; clear(i: number): void; picture(): void; password(): void; leave(): void; /** What this visitor can do about being friends. */ friend?: { text: string; go?: () => void } | null }
 /** A driver's page. Everyone sees the same one; only its owner can change it. */
 export function profileView(p: PublicPage, mine: boolean, shown: number, shot: (s: Showcase) => string, act: ProfileActions) {
   const next = FRAMES.find((f) => f.level > p.level), frame = frameOf(p.level);
@@ -112,7 +112,8 @@ export function profileView(p: PublicPage, mine: boolean, shown: number, shot: (
   return h('section', { className: 'panel wide profile' },
     h('button', { className: 'plain', onclick: act.back }, 'Back'),
     h('div', { className: 'who' }, mine ? h('button', { className: 'bare', title: 'Change picture', aria: { label: 'Change picture' }, onclick: act.picture }, face(p, 7.5)) : face(p, 7.5),
-      h('div', null, h('h2', null, p.name), h('p', null, `Level ${p.level}${frame.id === 'plain' ? '' : `, ${frame.name}`}`), progress(p.xp), mine && h('button', { className: 'plain', onclick: act.picture }, 'Change picture'))),
+      h('div', null, h('h2', null, p.name), h('p', null, `Level ${p.level}${frame.id === 'plain' ? '' : `, ${frame.name}`}`), progress(p.xp), mine && h('button', { className: 'plain', onclick: act.picture }, 'Change picture'),
+        act.friend && (act.friend.go ? h('button', { className: 'go befriend', onclick: act.friend.go }, act.friend.text) : h('p', { className: 'befriend' }, act.friend.text)))),
     h('div', { className: 'stats' }, stat(count(p.races), 'Races'), stat(count(p.wins), 'Wins'), stat(p.races ? `${Math.round((p.wins / p.races) * 100)}%` : '–', 'Won'), stat(count(p.podiums), 'Podiums'), stat(count(p.onlineWins), 'Online wins'), stat(hours(p.playMs), 'Played')),
     h('h3', null, mine ? 'Your best three cars' : 'Best three cars'),
     h('div', { className: 'slots' }, ...p.showcase.map((s, i) => {

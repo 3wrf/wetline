@@ -6,6 +6,7 @@ import { PROTOCOL_VERSION } from '../shared/src/constants.ts';
 import { stockBuild } from '../shared/src/vehicle/build.ts';
 import { decode, encodeState } from '../shared/src/net/codec.ts';
 import type { ClientMessage, NetCar, ServerMessage, Snapshot } from '../shared/src/net/protocol.ts';
+import type { Circle } from '../shared/src/career/career.ts';
 import { loadTrack } from '../shared/src/track/track.ts';
 
 let server: RunningServer;
@@ -105,6 +106,33 @@ it('keeps guests out of online rooms and pays those who race there', async () =>
   await new Promise((r) => setTimeout(r, 60));
   expect(a.log.some((m) => m.type === 'reward')).toBe(false);
   for (const c of [a, b, g]) c.ws.close();
+}, 15_000);
+
+it('shows friends the room a player is in and lets them be called there', async () => {
+  const open = async (name: string) => {
+    const r = await fetch(`http://localhost:${server.port}/api/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, password: 'test-pass' }) }), cookie = r.headers.get('set-cookie')!.split(';')[0]!;
+    const ws = new WebSocket(`ws://localhost:${server.port}/ws`, { headers: { cookie } });
+    await new Promise((ok) => ws.once('open', ok));
+    ws.send(JSON.stringify({ type: 'hello', version: PROTOCOL_VERSION, profile: { name, car: 'kestrel-r', build: stockBuild('kestrel-r') } }));
+    const call = async (what: string, b?: object) => { const x = await fetch(`http://localhost:${server.port}/api/friends${what}`, b ? { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(b) } : { headers: { cookie } }); return { status: x.status, ...((await x.json()) as Partial<Circle>) }; };
+    return { ws, call };
+  };
+  const f = await open('Fay'), g = await open('Gus'), n = await open('Nia');
+  expect((await fetch(`http://localhost:${server.port}/api/friends`)).status).toBe(401);
+  await f.call('/add', { name: 'Gus' }); await g.call('/add', { name: 'Fay' });
+  f.ws.send(JSON.stringify({ type: 'create', config: { track: 'foundry', open: false } }));
+  await new Promise((r) => setTimeout(r, 100));
+  const room = (await g.call('')).friends![0]!.room!;
+  expect(room).toMatchObject({ track: 'foundry', full: false, racing: false }); expect(server.lobby.find(room.code)).toBeTruthy();
+  expect((await n.call('')).friends).toHaveLength(0); expect((await n.call('/invite', { id: 'gus' })).status).toBe(403); expect((await f.call('/invite', { id: 'nia' })).status).toBe(403);
+  expect((await f.call('/invite', { id: 'gus' })).status).toBe(200);
+  expect((await g.call('')).invites).toMatchObject([{ from: { id: 'fay' }, code: room.code, track: 'foundry' }]);
+  g.ws.send(JSON.stringify({ type: 'join', code: room.code })); await new Promise((r) => setTimeout(r, 100));
+  g.ws.send(JSON.stringify({ type: 'leave' })); expect((await g.call('')).invites).toHaveLength(0);
+  await f.call('/invite', { id: 'gus' }); f.ws.send(JSON.stringify({ type: 'leave' }));
+  await new Promise((r) => setTimeout(r, 100));
+  expect(await g.call('')).toMatchObject({ invites: [], friends: [{ room: null }] });
+  for (const c of [f, g, n]) c.ws.close();
 }, 15_000);
 
 it('sends a sound once, then only confirms it is unchanged', async () => {

@@ -43,6 +43,7 @@ export async function playerApi(req: IncomingMessage, res: ServerResponse, path:
 
   if (get) {
     if (what === 'me') return reply(res, 200, { me: p && a.me(p), ready: a.store.ready }), true;
+    if (what === 'friends') return reply(res, 200, a.circle(mine())), true;
     if (what.startsWith('player/')) {
       const q = a.player(nameKey(what.slice(7)));
       if (!q || q.banned) throw new Refusal('There is no driver with that name.', 404);
@@ -74,6 +75,9 @@ export async function playerApi(req: IncomingMessage, res: ServerResponse, path:
       reply(res, 200, { me: p && a.me(p), notices: a.notices(p, guest), ready: a.store.ready });
       return true;
     case 'bye': a.leave(p, guest); reply(res, 200, {}); return true;
+    case 'friends/add': a.befriend(mine(), b.name); reply(res, 200, a.circle(mine())); return true;
+    case 'friends/remove': a.unfriend(mine(), b.id); reply(res, 200, a.circle(mine())); return true;
+    case 'friends/invite': a.invite(mine(), b.id); reply(res, 200, {}); return true;
     case 'race/start': reply(res, 200, { ticket: a.startSolo(mine(), b) }); return true;
     case 'race/finish': reply(res, 200, a.finishSolo(mine(), b)); return true;
     case 'feedback': a.write(p, guest, b, ip); reply(res, 200, { ok: true }); return true;

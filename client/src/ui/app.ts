@@ -16,6 +16,7 @@ import { startingQuality } from '../render/autoQuality.ts';
 import type { QualityId } from '../render/quality.ts';
 import { h, morph, time } from './dom.ts';
 import { face } from './face.ts';
+import { callFriends, FriendsView, inviteDialog } from './friends.ts';
 import { Hud } from './hud.ts';
 import { icon, type Icon } from './icons.ts';
 import { carPicture, count, type Dialog, feedbackDialog, type Host, loginDialog, noticeDialog, passwordDialog, pictureDialog, profileView, progress } from './people.ts';
@@ -34,7 +35,7 @@ const STATS: { label: string; value: (c: CarSpec) => number; text: (c: CarSpec) 
 const SWATCHES = [...PAINTS, '#b0452a', '#e8c020', '#5fd0c8', '#d7c7a8', '#a9adb2'];
 const HOURS: [string, RideTime][] = [['Whole day', 'auto'], ['Morning', 'morning'], ['Midday', 'noon'], ['Sunset', 'sunset'], ['Night', 'moon']];
 const YEAR: [string, Season | 'auto'][] = [['All year', 'auto'], ['Spring', 'spring'], ['Summer', 'summer'], ['Autumn', 'autumn'], ['Winter', 'winter']];
-type Screen = 'ride' | 'home' | 'garage' | 'solo' | 'online' | 'lobby' | 'settings' | 'race' | 'results' | 'profile';
+type Screen = 'ride' | 'home' | 'garage' | 'solo' | 'online' | 'lobby' | 'settings' | 'race' | 'results' | 'profile' | 'friends';
 
 /** Menus and the flow between them. Holds no race logic. */
 export class App {
@@ -107,6 +108,8 @@ export class App {
     this.account.where = () => (this.screen === 'garage' ? 'Garage' : this.screen !== 'race' ? (this.game.transport && !this.game.transport.solo ? 'Online' : 'Menu') : getTrackDef(this.game.room?.config.track ?? '').free ? 'Free ride' : this.game.transport?.solo ? 'Race' : 'Online');
     this.account.onChange = () => this.signed();
     this.account.onNotices = (n) => { this.waiting = n; this.tell(); };
+    this.account.busy = () => this.screen === 'race';
+    this.account.onCircle = () => this.friendNews();
     void this.account.start().then(() => {
       if (code && this.account.me) join();
       else if (!this.account.me && this.screen === 'home' && !this.sheet) this.askLogin(code ? 'A friend is waiting for you.' : '', code ? join : undefined);
@@ -122,7 +125,7 @@ export class App {
     if (s !== 'profile' && s !== 'garage' && this.game.onStage) this.stageCar(null);
     if (s !== 'garage') this.teaser = null;
     const views: Record<Screen, () => HTMLElement | null> = {
-      home: () => this.home(), garage: () => this.garage(), ride: () => this.rideSetup(), solo: () => this.soloSetup(), online: () => this.online(), lobby: () => this.lobby(), settings: () => this.settingsView(), race: () => null, results: () => this.results(), profile: () => this.profile(),
+      home: () => this.home(), garage: () => this.garage(), ride: () => this.rideSetup(), solo: () => this.soloSetup(), online: () => this.online(), lobby: () => this.lobby(), settings: () => this.settingsView(), race: () => null, results: () => this.results(), profile: () => this.profile(), friends: () => this.friends.draw(this.account.circle),
     };
     const next = views[s](), same = this.root.dataset.screen === s && this.view;
     for (const p of this.root.querySelectorAll('.pause')) p.remove();
@@ -141,6 +144,7 @@ export class App {
     this.hud.show(s === 'race' ? this.game.trackShape : null);
     if (s === 'race' && this.settings.radio && !this.music.on) this.music.play();
     if (this.sheet) this.root.append(this.sheet.el); else if (s !== 'race') this.tell();
+    if (s === 'friends' || s === 'lobby') void this.account.lookUp();
     if (s === 'online') { void this.refreshRooms(); this.poll = window.setInterval(() => void this.refreshRooms(), 3000); }
   }
 
@@ -179,7 +183,7 @@ export class App {
 
   /** Centre the showroom car in whatever space the current panel leaves. */
   private frame() {
-    const panel = { home: 430, profile: 544, garage: 470, ride: 544, solo: 544, online: 544, lobby: 544, settings: 544, race: 0, results: 0 }[this.screen];
+    const panel = { home: 430, friends: 544, profile: 544, garage: 470, ride: 544, solo: 544, online: 544, lobby: 544, settings: 544, race: 0, results: 0 }[this.screen];
     const wide = innerWidth > 900, free = wide ? 1 - panel / innerWidth : 1;
     // Step back until the car fits the free part of the window, then aim so it sits in the middle of it.
     this.game.back = wide ? Math.min(1.9, Math.max(1, 1.5 / (free * (innerWidth / innerHeight)))) : 1;
@@ -189,7 +193,7 @@ export class App {
   // --- Screens ---------------------------------------------------------------
 
   private home() {
-    const nav = (label: string, i: Icon, f: () => void, locked = '') => h('button', { className: `nav${locked && !this.account.me ? ' locked' : ''}`, onclick: () => (locked ? this.members(locked, f) : f()) }, icon(i), h('b', null, label), locked && !this.account.me && icon('lock'));
+    const nav = (label: string, i: Icon, f: () => void, locked = '', badge: Node | null = null) => h('button', { className: `nav${locked && !this.account.me ? ' locked' : ''}`, onclick: () => (locked ? this.members(locked, f) : f()) }, icon(i), h('b', null, label), badge, locked && !this.account.me && icon('lock'));
     const key = (text: string, ...keys: string[]) => h('div', null, h('span', null, ...keys.map((k) => h('kbd', null, k))), text);
     return h('section', { className: 'homewrap' }, this.driverCard(), h('div', { className: 'panel home' },
       h('h1', null, 'Wetline'),
@@ -197,6 +201,7 @@ export class App {
         nav('Race', 'race', () => this.go('solo')),
         nav('Free ride', 'ride', () => { this.go('ride'); this.curtain(() => this.showRide()); }, 'Log in to take the open road.'),
         nav('Online', 'online', () => this.go('online'), 'Log in to drive with friends.'),
+        nav('Friends', 'friends', () => this.go('friends'), 'Log in to add friends.', this.friendBadge()),
         nav('Garage', 'garage', () => this.openGarage()),
         nav('Settings', 'settings', () => this.go('settings')),
         nav('Having an issue?', 'feedback', () => this.askFeedback()),
@@ -226,7 +231,8 @@ export class App {
   }
   /** Read out what the server had to say, once nothing else is going on. */
   private tell() {
-    if (this.sheet || this.screen === 'race' || !this.waiting.length) return;
+    if (this.sheet || this.screen === 'race') return;
+    if (!this.waiting.length) return this.answerCall();
     const list = this.waiting;
     this.waiting = [];
     const draw = noticeDialog(this.host, list);
@@ -257,7 +263,7 @@ export class App {
     if (me && this.page?.mine) this.page = { ...me, mine: true };
     if (this.screen === 'race' || this.screen === 'lobby') return;
     if (this.screen === 'profile' && !this.page) return this.go('home');
-    if (!me && (this.screen === 'online' || this.screen === 'ride')) return this.go('home');
+    if (!me && (this.screen === 'online' || this.screen === 'ride' || this.screen === 'friends')) return this.go('home');
     this.go(this.screen);
   }
   private keepAt = 0;
@@ -278,11 +284,58 @@ export class App {
       h('div', null, h('b', null, me.name), h('span', null, `Level ${me.level}`), progress(me.xp), h('span', { className: 'money' }, icon('coin'), count(me.money))));
   }
 
+  // --- Friends
+
+  private readonly friends = new FriendsView({
+    back: () => this.go('home'), open: (id) => this.openProfile(id), join: (code) => this.joinRoom(code),
+    add: (name) => void this.account.befriend(name).then(() => this.friends.clear(), (e) => this.toast((e as Error).message)),
+    remove: (id) => void this.account.unfriend(id).catch((e) => this.toast((e as Error).message)),
+  }, () => this.refresh(['friends']));
+  /** Invites already answered or turned down on this page. */
+  private readonly heard = new Set<string>();
+  /** Friends called to the room this driver is in now. */
+  private called = { code: '', ids: new Set<string>() };
+  private joinRoom(code: string) { void this.connect((t) => t.send({ type: 'join', code })); }
+  /** Redraw in place, if one of these screens is showing. Leaves focus and dialogs alone. */
+  private refresh(screens: Screen[]) {
+    if (!this.view || !screens.includes(this.screen) || (this.screen === 'lobby' && !this.game.room) || (this.screen === 'profile' && !this.page)) return;
+    const next = this.screen === 'friends' ? this.friends.draw(this.account.circle) : this.screen === 'lobby' ? this.lobby() : this.screen === 'profile' ? this.profile() : this.home();
+    this.view = morph(this.view, next) as HTMLElement;
+  }
+  private friendNews() { this.refresh(['home', 'friends', 'lobby', 'profile']); this.tell(); }
+  private friendBadge() {
+    const c = this.account.circle, here = c.friends.filter((f) => f.here).length;
+    return c.asks.length ? h('span', { className: 'badge new', title: 'Friend requests' }, String(c.asks.length)) : here ? h('span', { className: 'badge', title: 'Friends here now' }, String(here)) : null;
+  }
+  private answerCall() {
+    const i = this.account.circle.invites.find((x) => !this.heard.has(x.id) && x.code !== this.game.room?.code);
+    if (!i) return;
+    this.heard.add(i.id);
+    this.open(inviteDialog(this.host, i, () => this.joinRoom(i.code)));
+  }
+  private callIn(code: string) {
+    if (this.called.code !== code) this.called = { code, ids: new Set() };
+    const { ids } = this.called;
+    return callFriends(this.account.circle, code, ids, (f) => {
+      ids.add(f.id); this.refresh(['lobby']);
+      this.account.invite(f.id).catch((e) => { ids.delete(f.id); this.refresh(['lobby']); this.toast((e as Error).message); });
+      // Someone who missed it can be called again.
+      setTimeout(() => { if (ids.delete(f.id)) this.refresh(['lobby']); }, 30_000);
+    });
+  }
+  private friendship(id: string, name: string) {
+    const c = this.account.circle, has = (l: { id: string }[]) => l.some((x) => x.id === id);
+    if (!this.account.me) return null;
+    if (has(c.friends)) return { text: 'Your friend' };
+    if (has(c.sent)) return { text: 'Friend request sent' };
+    return { text: has(c.asks) ? 'Accept friend' : 'Add friend', go: () => void this.account.befriend(name).catch((e) => this.toast((e as Error).message)) };
+  }
+
   private page: (PublicPage & { mine: boolean }) | null = null;
   private slot = 0;
   private profileBack: Screen = 'home';
   private openProfile(id?: string) {
-    const show = (p: PublicPage, mine: boolean) => { this.profileBack = this.screen === 'lobby' ? 'lobby' : 'home'; this.page = { ...p, mine }; this.slot = Math.max(0, p.showcase.findIndex(Boolean)); this.stageCar(p.showcase[this.slot] ?? null); this.go('profile'); };
+    const show = (p: PublicPage, mine: boolean) => { this.profileBack = this.screen === 'lobby' || this.screen === 'friends' ? this.screen : 'home'; this.page = { ...p, mine }; this.slot = Math.max(0, p.showcase.findIndex(Boolean)); this.stageCar(p.showcase[this.slot] ?? null); this.go('profile'); };
     if (!id || id === this.account.me?.id) return show(this.account.me!, true);
     this.account.page(id).then((p) => show(p, false), (e) => this.toast((e as Error).message));
   }
@@ -295,6 +348,7 @@ export class App {
       this.account.dress({ showcase }).catch((e) => this.toast((e as Error).message));
     };
     return profileView(p, p.mine, this.slot, (s) => this.game.picture(s.car, s.build), {
+      friend: p.mine ? null : this.friendship(p.id, p.name),
       back: () => this.go(this.profileBack), show: (i) => { this.slot = i; this.stageCar(p.showcase[i] ?? null); this.go('profile'); },
       put: (i) => change(i, { car: now.car, build: { ...now.build } }), clear: (i) => change(i, null),
       picture: () => this.open(pictureDialog(this.host)), password: () => this.open(passwordDialog(this.host)),
@@ -548,6 +602,7 @@ export class App {
       h('button', { className: 'plain', onclick: () => this.exit('online') }, 'Leave room'),
       h('div', { className: 'row' }, h('h2', null, 'Room ', h('code', null, room.code)), h('button', { onclick: () => void this.copyInvite(room.code) }, 'Copy invite link')),
       h('ul', { className: 'drivers' }, ...humans.map((e) => h('li', null, e.who ? h('button', { className: 'bare', title: `Open the profile of ${e.name}`, onclick: () => this.openProfile(e.who!.id) }, face(e.who, 2.6)) : h('i', { style: `background:${e.build.paint}` }), h('b', null, e.name, e.who ? h('small', null, `Level ${e.who.level}`) : null), h('span', null, getCar(e.car).name), h('em', null, e.id === room.hostId ? 'Host' : room.phase === 'racing' ? 'Racing' : e.ready ? 'Ready' : 'Not ready')))),
+      this.callIn(room.code),
       this.configForm(room.config, (config) => send.send({ type: 'config', config }), host && room.phase !== 'racing', TRACKS),
       h('div', { className: 'row' },
         room.phase === 'racing' ? h('p', null, 'A race is running. You join the next one.')

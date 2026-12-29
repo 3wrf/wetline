@@ -52,6 +52,12 @@ export interface PublicPage extends Card { xp: number; races: number; wins: numb
 /** What the signed-in driver knows about themself. */
 export interface Me extends PublicPage { /** Only the owner is told where their page is. */ office?: string; money: number; garage: { at: number; car: string; builds: Record<string, unknown> } | null }
 export interface Notice { id: string; at: number; title: string; text: string }
+/** A friend, or someone who may become one. `here` is empty while they are away. */
+export interface Friend extends Card { here: string; seen: number; room: { code: string; track: string; full: boolean; racing: boolean } | null }
+export interface Invite { id: string; from: Card; code: string; track: string }
+/** Friends, people who asked to be one, people this driver asked, and rooms they were called to. */
+export interface Circle { friends: Friend[]; asks: Card[]; sent: Card[]; invites: Invite[] }
+export const MAX_FRIENDS = 100;
 export const SHOWCASE_SLOTS = 3;
 export const NAME_RULE = /^[\p{L}\p{N}_-]{3,16}$/u;
 export const PASSWORD_MIN = 6;
