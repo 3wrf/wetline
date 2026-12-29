@@ -20,7 +20,7 @@ let model: Meridian | undefined;
 export const meridian = () => model;
 
 export async function loadMeridian(base: string) {
-  const [meta, data] = await Promise.all([fetch(`${base}cars/meridian.json`).then((r) => r.json() as Promise<Meta>), fetch(`${base}cars/meridian.bin`).then((r) => { if (!r.ok) throw new Error('car model missing'); return r.arrayBuffer(); })]);
+  const [meta, data] = await Promise.all([fetch(`${base}cars/meridian.json`, { cache: 'no-cache' }).then((r) => r.json() as Promise<Meta>), fetch(`${base}cars/meridian.bin`).then((r) => { if (!r.ok) throw new Error('car model missing'); return r.arrayBuffer(); })]);
   provide(meta, data);
 }
 export const provide = (meta: Meta, data: ArrayBuffer) => { model = unpack(meta, data); };

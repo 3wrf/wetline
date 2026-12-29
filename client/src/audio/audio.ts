@@ -276,7 +276,7 @@ export class Audio {
   bank(name: string) {
     let p = this.banks.get(name);
     if (!p) this.banks.set(name, (p = (async () => {
-      this.meta ??= fetch(`${BASE}banks.json`).then((r) => r.json() as Promise<Meta>);
+      this.meta ??= fetch(`${BASE}banks.json`, { cache: 'no-cache' }).then((r) => r.json() as Promise<Meta>);
       const m = await this.meta;
       const sweep = async (n: string): Promise<Sweep> => {
         const b = await this.load(n), k = b.sampleRate / m[n]!.rate;

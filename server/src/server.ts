@@ -179,7 +179,7 @@ function route(req: IncomingMessage, res: ServerResponse, lobby: Lobby, path: st
     ...(ranged && { 'content-range': `bytes ${start}-${end}/${size}` }),
     'content-length': Math.max(0, end - start + 1),
     'content-type': MIME[extname(file)] ?? 'application/octet-stream',
-    'cache-control': file.includes(`${sep}assets${sep}`) ? 'public, max-age=31536000, immutable' : /[\\/](textures|audio|ambience|music|cars)[\\/]/.test(file) ? 'public, max-age=86400' : 'no-cache',
+    'cache-control': file.includes(`${sep}assets${sep}`) ? 'public, max-age=31536000, immutable' : /[\\/](textures|audio|ambience|music|cars)[\\/]/.test(file) && extname(file) !== '.json' ? 'public, max-age=86400' : 'no-cache',
     'x-content-type-options': 'nosniff',
   });
   if (req.method === 'HEAD') return void res.end();
