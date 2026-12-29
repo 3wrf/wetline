@@ -200,7 +200,7 @@ export class CarSurface {
 export class Shell {
   readonly pos: number[] = []; readonly nor: number[] = []; readonly uv: number[] = []; readonly col: number[] = [];
   private readonly c = new THREE.Color('#ffffff');
-  color(c: string) { this.c.set(c); return this; }
+  color(c: string | THREE.Color) { this.c.set(c); return this; }
   vert(p: P3, n: P3, u = 0, v = 0) { this.pos.push(...p); this.nor.push(...n); this.uv.push(u, v); this.col.push(this.c.r, this.c.g, this.c.b); }
   /** A triangle, wound to agree with its normals. */
   tri(a: Hit, b: Hit, c: Hit, uv?: readonly [P2, P2, P2]) {
@@ -233,6 +233,13 @@ export class Shell {
   add(g: THREE.BufferGeometry) {
     const q = g.index ? g.toNonIndexed() : g, p = q.getAttribute('position'), n = q.getAttribute('normal'), t = q.getAttribute('uv');
     for (let i = 0; i < p.count; i++) this.vert([p.getX(i), p.getY(i), p.getZ(i)], [n.getX(i), n.getY(i), n.getZ(i)], t?.getX(i), t?.getY(i));
+    return this;
+  }
+  /** Like add, but the part brings its own colours. */
+  keep(g: THREE.BufferGeometry) {
+    const from = this.pos.length / 3; this.add(g);
+    const c = (g.index ? g.toNonIndexed() : g).getAttribute('color');
+    for (let i = 0; i < c.count; i++) { this.col[(from + i) * 3] = c.getX(i); this.col[(from + i) * 3 + 1] = c.getY(i); this.col[(from + i) * 3 + 2] = c.getZ(i); }
     return this;
   }
   /** Copy everything so far to the other side of the car. */

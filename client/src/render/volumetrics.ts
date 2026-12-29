@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { FullscreenPass, hdrTarget } from './fullscreen.ts';
 import { G, MAX_CONES } from './globals.ts';
 import { NOISE_GLSL } from './patch.ts';
+import type { Sun } from './sun.ts';
 
 export interface Atmosphere {
   /** Extinction per metre at ground level. */
@@ -89,7 +90,7 @@ export class Volumetrics {
           if (uHasShadow) {
             vec4 sc = uShadowMatrix * vec4(p, 1.);
             sc.xyz /= sc.w;
-            if (all(greaterThan(sc.xyz, vec3(0.))) && all(lessThan(sc.xyz, vec3(1.)))) lit = texture(tShadow, vec3(sc.xy, sc.z - .002));
+            if (all(greaterThan(sc.xyz, vec3(.505, .005, 0.))) && all(lessThan(sc.xyz, vec3(.995, .995, 1.)))) lit = texture(tShadow, vec3(sc.xy, sc.z - .002));
           }
           vec3 inS = uAmbient + uSunColor * phase * lit * uShafts;
           float a = exp(-d * dt);
@@ -120,10 +121,11 @@ export class Volumetrics {
             float edge = smoothstep(cosA, mix(cosA, 1., .75), along / len);
             float end = 1. - smoothstep(range * .35, range, along);
             float drift = .6 + .8 * vnoise(p.xz * .35 + vec2(uTime * .6, p.y * .5));
-            sum += edge * end * drift / (1. + len * len * .02);
+            sum += edge * end * drift * (.12 + .88 * smoothstep(0., 9., along)) / (1. + len * len * .02);
           }
           float scatter = .35 + 1.3 * pow(max(dot(rd, -axis), 0.), 4.);
-          light += uConeColor[i].rgb * sum * dt * scatter * exp(-h.x * uDensity) * .02;
+          // From behind the wheel one looks along one's own beams, which then need holding back.
+          light += uConeColor[i].rgb * (1. - uConeColor[i].w) * sum * dt * scatter * exp(-h.x * uDensity) * .02;
         }
         outColor = vec4(light, through);
       }`, {
@@ -142,17 +144,17 @@ export class Volumetrics {
     this.pass = this.build(steps);
   }
 
-  render(renderer: THREE.WebGLRenderer, depth: THREE.Texture, camera: THREE.PerspectiveCamera, sun: THREE.DirectionalLight, a: Atmosphere, ground: number) {
+  render(renderer: THREE.WebGLRenderer, depth: THREE.Texture, camera: THREE.PerspectiveCamera, sun: Sun, a: Atmosphere, ground: number) {
     const u = this.pass.material.uniforms;
     u.tDepth!.value = depth;
     const shadow = sun.shadow.map?.depthTexture ?? null;
     u.tShadow!.value = shadow;
     u.uHasShadow!.value = !!shadow && sun.castShadow;
-    u.uShadowMatrix!.value.copy(sun.shadow.matrix);
+    u.uShadowMatrix!.value.copy(sun.shadow.wide);
     u.uInvProj!.value.copy(camera.projectionMatrixInverse);
     u.uCamWorld!.value.copy(camera.matrixWorld);
     u.uCam!.value.setFromMatrixPosition(camera.matrixWorld);
-    u.uSunDir!.value.copy(sun.position).sub(sun.target.position).normalize();
+    u.uSunDir!.value.copy(sun.position).normalize();
     u.uSunColor!.value.copy(sun.color).multiplyScalar(sun.intensity);
     u.uAmbient!.value.copy(a.ambient);
     u.uDensity!.value = a.density;

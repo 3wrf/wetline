@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { Lod } from './kit.ts';
 
 export interface Placement { x: number; y: number; z: number; yaw: number; sx?: number; sy?: number; sz?: number; color?: THREE.Color; extra?: number }
 
@@ -11,7 +12,7 @@ const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3
  *
  * `extra` becomes the per-instance attribute `aExtra` (animation phase, atlas row).
  */
-export function instanced(geometry: THREE.BufferGeometry, material: THREE.Material, places: readonly Placement[], opts: { tile?: number; cast?: boolean; receive?: boolean; layer?: number } = {}): THREE.Group {
+export function instanced(geometry: THREE.BufferGeometry, material: THREE.Material, places: readonly Placement[], opts: { tile?: number; cast?: boolean; receive?: boolean; layer?: number; /** Leave out tiles further than `to`, or nearer than `from`, metres. */ lod?: { list: Lod[]; from?: number; to?: number; block?: { size: number; far: number } } } = {}): THREE.Group {
   const tiles = new Map<string, Placement[]>(), size = opts.tile ?? 160;
   for (const a of places) {
     const k = `${Math.floor(a.x / size)},${Math.floor(a.z / size)}`;
@@ -20,7 +21,7 @@ export function instanced(geometry: THREE.BufferGeometry, material: THREE.Materi
     t.push(a);
   }
   const group = new THREE.Group();
-  for (const t of tiles.values()) {
+  for (const [key, t] of tiles) {
     const extra = t.some((a) => a.extra !== undefined);
     // Attributes are shared by reference; only the per-instance one is new.
     let g = geometry;
@@ -39,6 +40,7 @@ export function instanced(geometry: THREE.BufferGeometry, material: THREE.Materi
     mesh.receiveShadow = opts.receive ?? true;
     if (opts.layer) mesh.layers.set(opts.layer);
     mesh.computeBoundingSphere();
+    if (opts.lod) { const [i, j] = key.split(',').map(Number) as [number, number]; opts.lod.list.push({ object: mesh, x: (i + 0.5) * size, z: (j + 0.5) * size, from: opts.lod.from ?? 0, to: opts.lod.to ?? Infinity, block: opts.lod.block && { x: (Math.floor(((i + 0.5) * size) / opts.lod.block.size) + 0.5) * opts.lod.block.size, z: (Math.floor(((j + 0.5) * size) / opts.lod.block.size) + 0.5) * opts.lod.block.size, far: opts.lod.block.far } }); }
     group.add(mesh);
   }
   return group;

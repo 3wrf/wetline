@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { FullscreenPass } from './fullscreen.ts';
 import { G } from './globals.ts';
+import type { FrameInput } from './pipeline.ts';
 
 export const LUT_PRESETS = ['Broadcast', 'Sodium', 'Cold front', 'Neon', 'Bleach', 'Monochrome'] as const;
 export type LutPreset = (typeof LUT_PRESETS)[number];
@@ -15,8 +16,10 @@ export interface GradeSettings {
   temperature: number;
   bloom: number;
   grain: number;
+  /** Smear of things rushing past, 0 off to 1 for a full shutter. */
+  motion: number;
 }
-export const DEFAULT_GRADE: GradeSettings = { preset: 'Broadcast', exposure: 0, contrast: 1, saturation: 1, temperature: 0, bloom: 1, grain: 0.5 };
+export const DEFAULT_GRADE: GradeSettings = { preset: 'Broadcast', exposure: 0, contrast: 1, saturation: 1, temperature: 0, bloom: 1, grain: 0.15, motion: 0.35 };
 
 const LUT_SIZE = 32;
 type Rgb = [number, number, number];
@@ -74,18 +77,19 @@ export class Grade {
       uniform sampler2D tScene, tVolume, tBloom, tDepth;
       uniform sampler3D tLut;
       uniform vec2 uVolTexel;
+      uniform sampler2D tIndirect; uniform bool uIndirect, uInside; uniform mat4 uInvProj, uCamWorld, uPrev, uHero; uniform vec3 uHalf; uniform int uTaps; uniform float uShutter; uniform vec2 uFocus;
       uniform float uExposure, uBloom, uGrain, uSpeed, uTime, uNear, uFar;
       float lin(float d){ return uNear * uFar / (uFar - d * (uFar - uNear)); }
       /** Depth-aware upsample: low-resolution fog must not bleed across silhouettes. */
-      vec4 volume(vec2 uv){
+      void volume(vec2 uv, out vec4 air, out vec4 near){
         float here = lin(texture(tDepth, uv).r);
-        vec4 sum = vec4(0.); float total = 0.;
+        vec4 sum = vec4(0.), sum2 = vec4(0.); float total = 0.;
         for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
           vec2 q = uv + vec2(x, y) * uVolTexel;
           float w = exp(-abs(lin(texture(tDepth, q).r) - here) / (here * .04 + .1)) * (2. - abs(float(x))) * (2. - abs(float(y))) + 1e-4;
-          sum += texture(tVolume, q) * w; total += w;
+          sum += texture(tVolume, q) * w; if (uIndirect) sum2 += texture(tIndirect, q) * w; total += w;
         }
-        return sum / total;
+        air = sum / total; near = uIndirect ? sum2 / total : vec4(0., 0., 0., 1.);
       }
       // Stephen Hill's fit of the ACES reference and output transforms.
       vec3 aces(vec3 c){
@@ -96,15 +100,42 @@ export class Grade {
       void main(){
         vec2 fromCentre = vUv - .5;
         float edge = dot(fromCentre, fromCentre);
-        vec2 shift = fromCentre * edge * .012 * uSpeed;
+        vec2 shift = fromCentre * edge * .004 * uSpeed;
         vec3 c = vec3(texture(tScene, vUv - shift).r, texture(tScene, vUv).g, texture(tScene, vUv + shift).b);
-        // Speed blur, only near the edges of the frame so the car stays sharp.
-        float blur = smoothstep(.06, .4, edge) * uSpeed * .045;
-        if (blur > .0005) {
-          for (int i = 1; i <= 6; i++) c += texture(tScene, vUv - fromCentre * blur * float(i) / 6. ).rgb;
-          c /= 7.;
+        float raw = texture(tDepth, vUv).r, away = lin(raw);
+        if (uTaps > 0 && uShutter > 0. && !(uInside && away < 2.6)) {
+          // Where this point of the world was one shutter ago: the picture is smeared along that path.
+          vec4 e = uInvProj * vec4(vUv * 2. - 1., raw * 2. - 1., 1.); vec4 world = uCamWorld * vec4(e.xyz / e.w, 1.); vec3 own = abs((uHero * world).xyz);
+          if (any(greaterThan(own, uHalf))) {
+            vec4 was = uPrev * world; vec2 path = (vUv - (was.xy / was.w * .5 + .5)) * uShutter; path *= min(1., .035 / max(length(path), 1e-5));
+            if (was.w > 0. && dot(path, path) > 1e-6) {
+              float total = 1., j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
+              for (int i = 0; i < uTaps; i++) {
+                vec2 q = vUv + path * ((float(i) + j) / float(uTaps) - .5); float d = lin(texture(tDepth, q).r);
+                // Nearer, sharper things do not bleed into what lies behind them.
+                float w = smoothstep(.45, .8, d / away); c += texture(tScene, q).rgb * w; total += w;
+              }
+              c /= total;
+            }
+          }
         }
-        vec4 v = volume(vUv);
+        if (uFocus.y > 0.) {
+          // A wide-open lens: points off the plane of focus spread into discs.
+          float ring = min(abs(1. / away - 1. / uFocus.x) * uFocus.y, .011);
+          if (ring > .0006) {
+            vec2 shape = vec2(float(textureSize(tScene, 0).y) / float(textureSize(tScene, 0).x), 1.); float total = 1.;
+            for (int i = 1; i < 28; i++) {
+              float a = float(i) * 2.399963, r = sqrt(float(i) / 28.) * ring; vec2 q = vUv + vec2(cos(a), sin(a)) * shape * r; float d = lin(texture(tDepth, q).r);
+              float own = min(abs(1. / d - 1. / uFocus.x) * uFocus.y, .011), w = d > away * .93 || own > r ? 1. : 0.;
+              c += min(texture(tScene, q).rgb, vec3(4.)) * w; total += w;
+            }
+            c /= total;
+          }
+        }
+        vec4 v, near; volume(vUv, v, near);
+        // Corners darken only what the sky lights, so bright, directly lit places keep their strength.
+        float bright = dot(c, vec3(.2126, .7152, .0722));
+        c *= mix(near.a, 1., smoothstep(.6, 4., bright)); c += near.rgb * clamp(c / (bright + .12), 0., 1.) * .5;
         c = c * v.a + v.rgb;
         c += texture(tBloom, vUv).rgb * uBloom;
         c = aces(max(c, 0.) * uExposure);
@@ -116,7 +147,7 @@ export class Grade {
         outColor = vec4(c, 1.);
       }`, {
       tScene: { value: null }, tVolume: { value: null }, tBloom: { value: null }, tDepth: { value: null }, tLut: { value: this.lut },
-      uVolTexel: { value: new THREE.Vector2() }, uExposure: { value: 1 }, uBloom: { value: 1 }, uGrain: { value: 0 }, uSpeed: { value: 0 },
+      uVolTexel: { value: new THREE.Vector2() }, tIndirect: { value: null }, uIndirect: { value: false }, uInside: { value: false }, uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() }, uPrev: { value: new THREE.Matrix4() }, uHero: { value: new THREE.Matrix4() }, uHalf: { value: new THREE.Vector3() }, uTaps: { value: 0 }, uShutter: { value: 0 }, uFocus: { value: new THREE.Vector2(6, 0) }, uExposure: { value: 1 }, uBloom: { value: 1 }, uGrain: { value: 0 }, uSpeed: { value: 0 },
       uTime: G.uTime, uNear: { value: 0.1 }, uFar: { value: 1000 },
     });
   }
@@ -127,8 +158,24 @@ export class Grade {
     this.lut.needsUpdate = true;
   }
 
-  render(renderer: THREE.WebGLRenderer, scene: THREE.WebGLRenderTarget, volume: THREE.WebGLRenderTarget, bloom: THREE.Texture, camera: THREE.PerspectiveCamera) {
-    const u = this.pass.material.uniforms, s = this.settings;
+  private readonly now = new THREE.Matrix4();
+  private readonly before = new THREE.Matrix4();
+  private readonly inverse = new THREE.Matrix4();
+  private readonly eye = new THREE.Vector3();
+  private readonly last = new THREE.Vector3();
+  private readonly last2 = new THREE.Vector3();
+  render(renderer: THREE.WebGLRenderer, scene: THREE.WebGLRenderTarget, volume: THREE.WebGLRenderTarget, indirect: THREE.WebGLRenderTarget | null, bloom: THREE.Texture, f: FrameInput, taps: number, out: THREE.WebGLRenderTarget) {
+    const u = this.pass.material.uniforms, s = this.settings, camera = f.camera, now = this.now.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    u.tIndirect!.value = indirect?.texture ?? null; u.uIndirect!.value = !!indirect; u.uInside!.value = f.inside;
+    u.uInvProj!.value.copy(camera.projectionMatrixInverse); u.uCamWorld!.value.copy(camera.matrixWorld); u.uPrev!.value.copy(this.before);
+    u.uTaps!.value = taps;
+    // Shutter open for 1/60 s, whatever the frame rate. A camera cut is not movement.
+    const moved = this.last.distanceTo(this.eye.setFromMatrixPosition(camera.matrixWorld)); this.last.copy(this.eye);
+    u.uShutter!.value = f.dt > 0 && moved < 12 ? Math.min(1, 1 / 60 / f.dt) * s.motion : 0;
+    this.before.copy(now);
+    u.uHalf!.value.set(0, 0, 0);
+    if (f.hero) { f.hero.at.updateWorldMatrix(true, false); u.uHero!.value.makeTranslation(-f.hero.centre.x, -f.hero.centre.y, -f.hero.centre.z).multiply(this.inverse.copy(f.hero.at.matrixWorld).invert()); u.uHalf!.value.copy(f.hero.half); u.uFocus!.value.x = Math.max(1, this.eye.distanceTo(this.last2.setFromMatrixPosition(f.hero.at.matrixWorld)) - 1.6); }
+    u.uFocus!.value.y = f.hero ? f.focus * 0.03 : 0;
     u.tScene!.value = scene.texture;
     u.tDepth!.value = scene.depthTexture;
     u.tVolume!.value = volume.texture;
@@ -140,6 +187,6 @@ export class Grade {
     u.uSpeed!.value = this.speed;
     u.uNear!.value = camera.near;
     u.uFar!.value = camera.far;
-    this.pass.render(renderer, null);
+    this.pass.render(renderer, out);
   }
 }

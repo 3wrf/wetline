@@ -1,5 +1,5 @@
 /** Runs full computer races on every track and prints finish gaps, to catch bots that get stuck. */
-import { Room } from '../shared/src/race/room.ts';
+import { cleanProfile, Room } from '../shared/src/race/room.ts';
 import type { ServerMessage, Snapshot } from '../shared/src/net/protocol.ts';
 import { TRACKS } from '../shared/src/track/tracks.ts';
 
@@ -7,7 +7,7 @@ const only = process.argv[2];
 for (const d of TRACKS) if (!only || d.id === only) for (const skill of [0, 0.5, 1]) {
   let clock = 1000, snap: Snapshot | undefined;
   const room = new Room('BOTS', () => clock, 7 + skill * 10);
-  room.add({ control(_: ServerMessage) {}, snapshot(s: Snapshot) { snap = s; } }, { name: 'Idle', car: 'vanta-gt', paint: '#fff' });
+  room.add({ control(_: ServerMessage) {}, snapshot(s: Snapshot) { snap = s; } }, cleanProfile({ name: 'Idle', car: 'vanta-gt' }));
   room.applyConfig({ track: d.id, bots: 7, laps: 2, botSkill: skill });
   room.handle(room.hostId, { type: 'start' });
   const slow = new Map<number, number>(), worst = new Map<number, number>();

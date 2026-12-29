@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile), out = 'client/public/textures';
 mkdirSync(out, { recursive: true });
-const SETS = { asphalt: 'asphalt_04', cracked: 'asphalt_02', concrete: 'concrete_wall_008', brick: 'brick_wall_006', forest: 'forrest_ground_01', grass: 'leafy_grass', gravel: 'grass_path_2', rock: 'rock_face_03', mossrock: 'aerial_rocks_02', pinebark: 'pine_bark', bark: 'bark_brown_02' };
+const SETS = { asphalt: 'asphalt_04', cracked: 'asphalt_02', concrete: 'concrete_wall_008', brick: 'brick_wall_006', forest: 'forrest_ground_01', grass: 'leafy_grass', gravel: 'grass_path_2', rock: 'rock_face_03', mossrock: 'aerial_rocks_02', pinebark: 'pine_bark', bark: 'bark_brown_02', snow: 'snow_02', snowfield: 'snow_field_aerial', icyroad: 'asphalt_snow', leaves: 'forest_leaves_03' };
 const MAPS = { color: [1024, 78], normal: [1024, 80], rough: [512, 70] };
 
 await Promise.all(Object.entries(SETS).map(async ([name, src]) => {
@@ -17,7 +17,7 @@ await Promise.all(Object.entries(SETS).map(async ([name, src]) => {
 }));
 
 /** Keep the sky and a sliver of horizon: the ground is ours. Rows are copied exactly, so nothing is re-encoded. */
-for (const [name, src] of Object.entries({ dusk: 'belfast_sunset_puresky', twilight: 'kloppenheim_06_puresky' })) {
+for (const [name, src] of Object.entries({ dusk: 'belfast_sunset_puresky', twilight: 'kloppenheim_06_puresky', noon: 'qwantani_noon_puresky', sunset: 'qwantani_sunset_puresky', night: 'qwantani_night_puresky' })) {
   const b = readFileSync(`assets-src/skies/${src}.hdr`);
   let p = 0;
   const line = () => { const e = b.indexOf(10, p), s = b.toString('latin1', p, e); p = e + 1; return s; };

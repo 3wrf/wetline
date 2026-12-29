@@ -48,6 +48,13 @@ export class PlanarReflection {
     this.eye.setFromMatrixPosition(main.matrixWorld);
     const height = this.eye.clone().sub(this.point).dot(n);
     // Below the plane there is nothing to mirror, but the shadow map is refreshed in this pass, so still draw.
+    // A dry road shows no picture either: look away from everything, and move the mirror out of the road shader's reach.
+    if (G.uWetness.value < 0.2) {
+      cam.position.set(0, 1e5, 0); cam.up.set(0, 0, 1); cam.lookAt(0, 2e5, 0); cam.far = 1; cam.near = 0.1; cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+      G.uReflectionPlane.value.set(0, 1, 0, 1e6);
+      renderer.setRenderTarget(this.target); renderer.render(scene, cam);
+      return;
+    }
     if (height <= 0.01) { renderer.setRenderTarget(this.target); renderer.render(scene, cam); return; }
 
     // Mirror the eye, its target and its up vector.

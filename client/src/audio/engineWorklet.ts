@@ -1,4 +1,5 @@
 import { EngineCore, type Sweep } from './engineCore.ts';
+import type { Firing } from './voices.ts';
 
 declare const sampleRate: number;
 declare class AudioWorkletProcessor { readonly port: MessagePort }
@@ -12,8 +13,8 @@ class EngineProcessor extends AudioWorkletProcessor {
   private alive = true;
   constructor() {
     super();
-    this.port.onmessage = (e: MessageEvent<{ on: Sweep; off: Sweep } | null>) => {
-      if (e.data) this.core = new EngineCore(e.data.on, e.data.off, sampleRate);
+    this.port.onmessage = (e: MessageEvent<{ on: Sweep; off: Sweep; firing: Firing | null; model: number } | null>) => {
+      if (e.data) this.core = new EngineCore(e.data.on, e.data.off, sampleRate, Math.random, e.data.firing, e.data.model);
       else this.alive = false;
     };
   }

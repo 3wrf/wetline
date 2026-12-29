@@ -1,9 +1,10 @@
 import { COUNTDOWN_MS, FINISH_GRACE_MS, MAX_PLAYERS, PHYSICS_DT, SNAPSHOT_HZ } from '../constants.ts';
 import { clamp, mulberry32 } from '../math.ts';
-import { FLAG, type ClientMessage, type Entrant, type NetCar, type Phase, type Profile, type ResultRow, type RoomConfig, type RoomListing, type RoomState, type ServerMessage, type Snapshot } from '../net/protocol.ts';
+import { FLAG, RIDE_TIMES, type ClientMessage, type Entrant, type NetCar, type Phase, type Profile, type ResultRow, type RoomConfig, type RoomListing, type RoomState, type ServerMessage, type Snapshot } from '../net/protocol.ts';
 import { loadTrack, type Track, type TrackPoint } from '../track/track.ts';
-import { isTrackId, TRACKS } from '../track/tracks.ts';
-import { CARS, getCar, isCarId, isPaint, PAINTS } from '../vehicle/cars.ts';
+import { getTrackDef, isTrackId, SEASONS, TRACKS } from '../track/tracks.ts';
+import { cleanBuild, randomBuild } from '../vehicle/build.ts';
+import { CARS, getCar, isCarId } from '../vehicle/cars.ts';
 import { collideCar, createCarState, stepCar, type CarInput, type CarState, type Obstacle } from '../vehicle/physics.ts';
 import { Driver, DRIVER_NAMES } from './driver.ts';
 import { Progress } from './progress.ts';
@@ -27,12 +28,13 @@ const RACE_LIMIT_MS = 20 * 60_000;
 const MAX_SPEED = 125;
 const MOVE_SLACK = 5;
 
-export const defaultConfig = (): RoomConfig => ({ track: TRACKS[0]!.id, laps: 3, bots: 3, botSkill: 0.5, open: true });
+export const defaultConfig = (): RoomConfig => ({ track: TRACKS[0]!.id, laps: 3, bots: 3, botSkill: 0.5, open: true, time: 'auto', season: 'auto' });
 
 export function cleanProfile(p: unknown): Profile {
   const r = (p ?? {}) as Partial<Profile>;
   const name = typeof r.name === 'string' ? r.name.replace(/[\p{C}<>]/gu, '').trim().slice(0, 16) : '';
-  return { name: name || 'Driver', car: isCarId(r.car) ? r.car : CARS[0]!.id, paint: isPaint(r.paint) ? r.paint : PAINTS[0] };
+  const car = isCarId(r.car) ? r.car : CARS[0]!.id;
+  return { name: name || 'Driver', car, build: cleanBuild(car, r.build) };
 }
 
 /**
@@ -44,6 +46,8 @@ export class Room {
   phase: Phase = 'lobby';
   config = defaultConfig();
   startAt = 0;
+  /** Told once at the end of every race, after the players have been. */
+  onResults: ((rows: ResultRow[]) => void) | null = null;
   hostId = 0;
   private readonly members = new Map<number, { sink: RoomSink; entrant: Entrant }>();
   private racers = new Map<number, Racer>();
@@ -60,6 +64,8 @@ export class Room {
   }
 
   get size() { return this.members.size; }
+  /** Driving for its own sake: nobody wins, it never ends, and friends can turn up at any time. */
+  get free() { return !!getTrackDef(this.config.track).free; }
   get full() { return this.members.size >= MAX_PLAYERS; }
 
   listing(): RoomListing {
@@ -69,12 +75,13 @@ export class Room {
     };
   }
 
-  add(sink: RoomSink, profile: Profile): number {
+  add(sink: RoomSink, profile: Profile, who?: Entrant['who']): number {
     while (this.members.has(this.nextId) || this.racers.has(this.nextId)) this.nextId = (this.nextId % 250) + 1;
     const id = this.nextId;
     this.nextId = (this.nextId % 250) + 1;
-    this.members.set(id, { sink, entrant: { id, ...cleanProfile(profile), bot: false, ready: false, slot: -1 } });
+    this.members.set(id, { sink, entrant: { id, ...cleanProfile(profile), bot: false, ready: false, slot: -1, ...(who && { who }) } });
     if (!this.hostId) this.hostId = id;
+    if (this.phase === 'racing' && this.free) this.pull(this.members.get(id)!.entrant);
     sink.control({ type: 'joined', you: id });
     this.sendRoom();
     return id;
@@ -101,14 +108,16 @@ export class Room {
         m.entrant.ready = !!msg.ready;
         return this.sendRoom();
       case 'config':
-        if (!host || this.phase === 'racing') return;
+        if (!host) return;
+        // The hour and the season may change during a ride; nothing else may.
+        if (this.phase === 'racing') { if (!this.free) return; this.applyConfig({ time: msg.config?.time, season: msg.config?.season }); return this.sendRoom(); }
         this.applyConfig(msg.config);
         return this.sendRoom();
       case 'start':
         if (host && this.phase !== 'racing') this.start();
         return;
       case 'lobby':
-        if (host && this.phase === 'results') this.toLobby();
+        if (host && (this.phase === 'results' || (this.phase === 'racing' && this.free))) this.toLobby();
         return;
     }
   }
@@ -122,6 +131,8 @@ export class Room {
       bots: int(c.bots, 0, MAX_PLAYERS - 1, this.config.bots),
       botSkill: typeof c.botSkill === 'number' && Number.isFinite(c.botSkill) ? clamp(c.botSkill, 0, 1) : this.config.botSkill,
       open: typeof c.open === 'boolean' ? c.open : this.config.open,
+      time: RIDE_TIMES.find((t) => t === c.time) ?? this.config.time,
+      season: c.season === 'auto' ? 'auto' : SEASONS.find((x) => x === c.season) ?? this.config.season,
     };
   }
 
@@ -133,7 +144,7 @@ export class Room {
       const j = Math.floor(this.random() * (i + 1));
       [humans[i], humans[j]] = [humans[j]!, humans[i]!];
     }
-    const botCount = Math.min(this.config.bots, MAX_PLAYERS - humans.length);
+    const botCount = this.free ? 0 : Math.min(this.config.bots, MAX_PLAYERS - humans.length);
     const nameOffset = Math.floor(this.random() * DRIVER_NAMES.length);
     // Computer drivers take the front of the grid, so players start with someone to chase.
     for (let i = 0; i < botCount; i++) {
@@ -141,20 +152,27 @@ export class Room {
       const spec = CARS[Math.floor(this.random() * CARS.length)]!;
       this.enter({
         id: this.nextId, name: DRIVER_NAMES[(nameOffset + i) % DRIVER_NAMES.length]!, car: spec.id,
-        paint: PAINTS[Math.floor(this.random() * PAINTS.length)]!, bot: true, ready: true, slot: i,
+        build: randomBuild(spec.id, this.random), bot: true, ready: true, slot: i,
       });
     }
     humans.forEach((e, i) => { e.slot = botCount + i; e.ready = false; this.enter(e); });
     this.phase = 'racing';
     this.graceUntil = 0;
-    this.startAt = this.now() + COUNTDOWN_MS;
+    this.startAt = this.now() + (this.free ? 1200 : COUNTDOWN_MS);
     this.simClock = this.now();
     this.sendRoom();
   }
 
+  /** Join a ride that is already under way, on the first free place at its start. */
+  private pull(e: Entrant) {
+    const taken = new Set([...this.racers.values()].map((r) => r.entrant.slot));
+    for (e.slot = 0; taken.has(e.slot);) e.slot++;
+    this.enter(e);
+  }
+
   private enter(entrant: Entrant) {
     const g = this.track.gridSlot(entrant.slot);
-    const progress = new Progress(this.track, this.config.laps);
+    const progress = new Progress(this.track, this.free ? Infinity : this.config.laps);
     progress.reset(this.track.locate(g.x, g.z, g.index, this.tp).s);
     const net: NetCar = { id: entrant.id, t: this.now(), x: g.x, z: g.z, yaw: g.yaw, vf: 0, vl: 0, yawRate: 0, steer: 0, slip: 0, flags: 0, distance: progress.distance };
     let bot: Racer['bot'] = null;
@@ -166,6 +184,9 @@ export class Room {
     }
     this.racers.set(entrant.id, { entrant, net, progress, hint: g.index, bot });
   }
+
+  /** A driver's level or picture has changed. */
+  setWho(id: number, who: NonNullable<Entrant['who']>) { const m = this.members.get(id); if (m) m.entrant.who = who; }
 
   private toLobby() {
     this.phase = 'lobby';
@@ -185,7 +206,7 @@ export class Room {
     const moved = Math.hypot(s.x - r.net.x, s.z - r.net.z);
     const allowed = t < this.startAt ? 1.5 : (MAX_SPEED * (t - Math.max(r.net.t, this.startAt))) / 1000 + MOVE_SLACK;
     this.track.locate(s.x, s.z, r.hint, this.tp);
-    if (moved > allowed || Math.abs(this.tp.lateral) > this.track.barrier + 2) {
+    if (moved > allowed || Math.abs(this.tp.lateral) > this.track.limitAt(this.tp.s) + 2) {
       this.members.get(id)?.sink.control({ type: 'correct', x: r.net.x, z: r.net.z, yaw: r.net.yaw });
       return;
     }
@@ -198,7 +219,7 @@ export class Room {
     const ev = r.progress.update(s, t - this.startAt);
     r.net.distance = r.progress.distance;
     if (r.progress.finished) r.net.flags |= FLAG.finished;
-    if (!ev || this.phase !== 'racing') return;
+    if (!ev || this.phase !== 'racing' || this.free) return;
     this.broadcast({ type: 'lap', id: r.entrant.id, event: ev, bestLapMs: r.progress.bestLapMs });
     if (ev.type === 'finish' && !r.bot && !this.graceUntil) this.graceUntil = this.now() + FINISH_GRACE_MS;
   }
@@ -219,7 +240,7 @@ export class Room {
       const snap: Snapshot = { now, cars: [...this.racers.values()].map((r) => r.net) };
       for (const m of this.members.values()) m.sink.snapshot(snap);
     }
-    if (this.phase === 'racing') {
+    if (this.phase === 'racing' && !this.free) {
       const humans = [...this.racers.values()].filter((r) => !r.bot);
       const done = humans.every((r) => r.progress.finished);
       if (done || (this.graceUntil && now > this.graceUntil) || now - this.startAt > RACE_LIMIT_MS) this.finish();
@@ -259,6 +280,7 @@ export class Room {
         timeMs: r.progress.finished ? r.progress.finishMs : 0, bestLapMs: r.progress.bestLapMs, laps: r.progress.laps,
       }));
     this.broadcast({ type: 'results', rows });
+    this.onResults?.(rows);
     this.sendRoom();
   }
 

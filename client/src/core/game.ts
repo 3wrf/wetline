@@ -1,25 +1,30 @@
 import * as THREE from 'three';
 import { CLIENT_SEND_HZ, PHYSICS_DT } from '@shared/constants.ts';
 import { clamp, damp, lerp, wrapAngle } from '@shared/math.ts';
-import { FLAG, type NetCar, type ResultRow, type RoomState, type ServerMessage, type Snapshot } from '@shared/net/protocol.ts';
+import { FLAG, type NetCar, type ResultRow, type RoomConfig, type RoomState, type ServerMessage, type Snapshot } from '@shared/net/protocol.ts';
 import { Driver } from '@shared/race/driver.ts';
 import { Progress, type LapEvent } from '@shared/race/progress.ts';
 import { loadTrack, type Track, type TrackPoint } from '@shared/track/track.ts';
-import { getCar } from '@shared/vehicle/cars.ts';
-import { collideCar, createCarState, NO_INPUT, stepCar, type CarInput, type CarState } from '@shared/vehicle/physics.ts';
+import { type Build, tunedSpec } from '@shared/vehicle/build.ts';
+import { type CarSpec, getCar } from '@shared/vehicle/cars.ts';
+import { collideCar, createCarState, NO_INPUT, stepCar, worldVelocity, type CarInput, type CarState } from '@shared/vehicle/physics.ts';
 import { Audio } from '../audio/audio.ts';
 import { RemoteCar } from '../net/remoteCar.ts';
 import type { Transport } from '../net/transport.ts';
 import { AutoQuality, startingQuality } from '../render/autoQuality.ts';
 import { G, MAX_HEADLIGHTS } from '../render/globals.ts';
+import { picture } from '../render/thumbnail.ts';
 import { Pipeline } from '../render/pipeline.ts';
 import { prebuildCars } from '../vehicle/carBody.ts';
 import { CarView, type CarPose } from '../vehicle/carView.ts';
+import { mirrorMat } from '../vehicle/carMaterials.ts';
+import { shade } from '../vehicle/shade.ts';
+import type { DashState } from '../vehicle/dash.ts';
 import { Effects } from '../vehicle/effects.ts';
 import { World } from '../world/world.ts';
 import { Input, type Action } from './input.ts';
 import { RaceCamera, type CameraSubject } from './raceCamera.ts';
-import type { Settings } from './settings.ts';
+import { DRIVING, saveSettings, type Settings } from './settings.ts';
 
 export interface Standing { id: number; name: string; you: boolean; gapM: number; finished: boolean }
 export interface HudState {
@@ -29,6 +34,8 @@ export interface HudState {
   cars: { x: number; z: number; you: boolean }[]; rtt: number; ownSpeed: number;
   /** Red start lights showing, 0 to 5, and whether they have just gone out. */
   lights: number; go: boolean;
+  /** Driving for pleasure: nothing is being counted. */
+  free: boolean;
 }
 export interface GameEvents {
   room(room: RoomState, you: number): void;
@@ -52,7 +59,14 @@ export class Game {
   shift = 0;
   back = 1;
   drag = 0;
+  /** Which part of the car the garage is working on. */
+  focus = 'car';
+  /** Shown on the car's own screen. */
+  nowPlaying = '';
   paused = false;
+  /** A car to show instead of the driver's own: from someone's profile, or one so far seen only as a black shape edged in `neon`. */
+  onStage: { car: string; build: Build; neon?: string } | null = null;
+  private unshade: (() => void) | null = null;
   room: RoomState | null = null;
   you = 0;
   transport: Transport | null = null;
@@ -66,6 +80,12 @@ export class Game {
   private prev = { x: 0, z: 0, yaw: 0 };
   private progress: Progress | null = null;
   private coolDown: Driver | null = null;
+  /** Safe corner speeds for this car on this track, for the braking help. */
+  private pace: Float32Array | null = null;
+  /** The driver's own car as they tuned it. */
+  private tuned: CarSpec | null = null;
+  /** The circuit as a few hundred points, for the map in the car. */
+  private outline: { x: number; z: number }[] = [];
   private readonly controls: CarInput = { ...NO_INPUT };
   private readonly remotes = new Map<number, Remote>();
   private racing = false;
@@ -88,16 +108,18 @@ export class Game {
     if (settings.autoQuality) { settings.quality = startingQuality(this.pipeline.gpu); this.pipeline.setQuality(settings.quality); }
     this.pipeline.grade.apply(settings.grade);
     this.audio.setVolume(settings.volume);
+    this.camera.mode = settings.view;
     this.input = new Input((a) => {
-      if (a === 'camera') this.camera.next();
+      if (a === 'camera') { settings.view = this.camera.next(); saveSettings(settings); }
       else if (a === 'reset') this.recover();
       events.action(a);
     });
     this.camera.confine = (p) => {
-      const at = this.track.locate(p.x, p.z, this.racing ? this.car.hint : -1, point()), max = this.track.barrier - (this.racing ? 0.35 : 0.9);
+      const at = this.track.locate(p.x, p.z, this.racing ? this.car.hint : -1, point()), max = this.track.limitAt(at.s) - (this.racing ? 0.35 : 0.9);
       const over = at.lateral - clamp(at.lateral, -max, max);
       p.x -= at.tz * over;
       p.z += at.tx * over;
+      if (this.track.def.free) p.y = Math.max(p.y, this.track.ground(p.x, p.z, at, this.land).y + 0.5);
     };
     addEventListener('resize', () => this.pipeline.resize());
     this.loadWorld('harrow');
@@ -113,6 +135,7 @@ export class Game {
     if (this.world && this.track === track && !force) return;
     this.world?.dispose();
     this.track = track;
+    this.outline = Array.from({ length: Math.floor(track.length / 12) }, (_, i) => track.at(i * 12, 0));
     this.world = new World(this.pipeline.renderer, track, this.pipeline.quality);
     this.world.scene.add(this.effects.group);
     this.audio.setSpace(track.def.urban);
@@ -129,14 +152,22 @@ export class Game {
   }
 
   /** Put the chosen car and colour on the menu's turntable. */
+  private showTrail = '';
+  private flameFor = 0;
   refreshShowroom() {
-    const { car, paint } = this.settings.profile, spec = getCar(car);
+    const { car, build, neon = '' }: { car: string; build: Build; neon?: string } = this.onStage ?? this.settings.profile, spec = getCar(car);
+    this.unshade?.(); this.unshade = null;
     if (this.showCar?.spec.id !== spec.id) {
       if (this.showCar) { this.world.scene.remove(this.showCar.group); this.showCar.dispose(); this.arrive = 3.2; }
-      this.showCar = new CarView(spec, paint);
+      this.showCar = new CarView(spec, build);
       this.world.scene.add(this.showCar.group);
+    } else {
+      // Picking a colour for the boost flame lights it, so it can be seen.
+      if (this.showTrail && build.trail !== this.showTrail) { this.flameFor = 2.6; this.camera.turnTo(2.65); }
+      this.showCar.setBuild(build);
     }
-    this.showCar.setPaint(paint);
+    this.showTrail = build.trail;
+    if (neon) this.unshade = shade(this.showCar.group, neon);
     this.showCar.group.visible = !this.racing;
   }
 
@@ -161,7 +192,7 @@ export class Game {
       case 'lap':
         if (m.id === this.you) {
           this.events.lap(m.event, m.event.type !== 'sector' && m.event.timeMs <= m.bestLapMs + 0.5);
-          if (m.event.type === 'finish') this.coolDown = new Driver(this.track, this.view!.spec, 0);
+          if (m.event.type === 'finish') this.coolDown = new Driver(this.track, this.tuned!, 0);
           if (m.event.type !== 'sector') this.audio.beep(1320, 0.18, 0.12);
         }
         break;
@@ -183,7 +214,7 @@ export class Game {
       if (!r) {
         const e = this.room.entrants.find((x) => x.id === c.id);
         if (!e || !this.racing) continue;
-        r = { car: new RemoteCar(c), view: new CarView(getCar(e.car), e.paint), name: e.name, bot: e.bot, pose: { x: 0, y: 0, z: 0, yaw: 0, grade: 0, vf: 0, vl: 0, yawRate: 0, steer: 0, braking: false, boosting: false } };
+        r = { car: new RemoteCar(c), view: new CarView(getCar(e.car), e.build), name: e.name, bot: e.bot, pose: { x: 0, y: 0, z: 0, yaw: 0, grade: 0, vf: 0, vl: 0, yawRate: 0, steer: 0, braking: false, boosting: false } };
         this.world.scene.add(r.view.group);
         this.remotes.set(c.id, r);
       }
@@ -196,7 +227,6 @@ export class Game {
     if (!r) return;
     r.view.group.removeFromParent();
     r.view.dispose();
-    this.effects.forget(id);
     this.remotes.delete(id);
   }
 
@@ -208,14 +238,15 @@ export class Game {
     this.refreshShowroom();
     const me = room.entrants.find((e) => e.id === this.you);
     if (me && me.slot >= 0) {
-      const g = this.track.gridSlot(me.slot), spec = getCar(me.car);
+      const g = this.track.gridSlot(me.slot), spec = (this.tuned = tunedSpec(getCar(me.car), me.build));
       this.car = createCarState(g.x, g.y, g.z, g.yaw);
       this.car.hint = g.index;
       this.prev = { x: g.x, z: g.z, yaw: g.yaw };
-      this.view = new CarView(spec, me.paint);
+      this.view = new CarView(getCar(me.car), me.build);
       this.world.scene.add(this.view.group);
-      this.progress = new Progress(this.track, room.config.laps);
+      this.progress = new Progress(this.track, this.track.def.free ? Infinity : room.config.laps);
       this.progress.reset(this.track.locate(g.x, g.z, g.index, this.tp).s);
+      this.pace = this.track.speedProfile(spec, 0.86);
       this.audio.setCar(spec);
       this.camera.snap(this.subject());
       this.input.clear();
@@ -226,9 +257,10 @@ export class Game {
   }
 
   private endRace() {
+    this.sitIn(null);
     this.racing = false;
     for (const id of [...this.remotes.keys()]) this.dropRemote(id);
-    if (this.view) { this.view.group.removeFromParent(); this.view.dispose(); this.effects.forget(this.you); }
+    if (this.view) { this.view.group.removeFromParent(); this.view.dispose(); }
     this.view = null;
     this.progress = null;
     this.coolDown = null;
@@ -251,7 +283,7 @@ export class Game {
     if (!this.view || !this.transport || !this.room || this.coolDown || this.transport.now() < this.room.startAt) return;
     this.track.locate(this.car.x, this.car.z, this.car.hint, this.tp);
     const lat = clamp(this.tp.lateral, 2 - this.track.halfWidth, this.track.halfWidth - 2), p = this.track.at(this.tp.s, lat);
-    Object.assign(this.car, { x: p.x, z: p.z, yaw: p.yaw, vf: 0, vl: 0, yawRate: 0, gear: 0, steer: 0 });
+    Object.assign(this.car, { x: p.x, z: p.z, yaw: p.yaw, vf: 0, vl: 0, yawRate: 0, gear: 0, steer: 0, wheel: 0 });
     this.prev = { x: p.x, z: p.z, yaw: p.yaw };
   }
 
@@ -273,19 +305,44 @@ export class Game {
     }
   };
 
+  /** Hour and season shown in the menu before a ride has begun. */
+  ride: Pick<RoomConfig, 'time' | 'season'> = { time: 'auto', season: 'auto' };
+  private get rideTime() { return this.racing && this.transport && this.room ? this.transport.now() - this.room.startAt : 0; }
+  private readonly land = { y: 0, dx: 0, dz: 0 };
+  /** Eyes opening up in the dark of the tunnel, then dazzled for a moment on the way out. */
+  private adapted = 0;
+
   /** Advance and draw one frame. Split from the callback so tests can drive it. */
   step(dt: number) {
     const live = !(this.paused && this.transport?.solo);
     G.uTime.value += live ? dt : 0;
     if (live) this.transport?.pump(dt * 1000);
+    if (this.track.def.free) this.world.pass(this.rideTime, this.room?.config ?? this.ride);
+    this.pipeline.grade.baseExposure = this.world.sky.exposure * (1 + 0.9 * this.adapted);
     if (this.racing) this.raceFrame(live ? dt : 0);
     else this.showroomFrame(dt);
     if (live) this.effects.update(dt);
-    this.world.update(this.camera.camera, dt);
+    const hero = this.racing ? this.view : this.showCar;
+    this.world.update(this.camera.camera, hero?.group.position ?? this.camera.camera.position, dt);
+    const under = this.world.underground(this.camera.camera.position);
+    this.adapted = damp(this.adapted, under * (1 - this.world.sky.dark), under > this.adapted ? 1.6 : 2.6, dt);
+    this.audio.setTunnel(under);
     const ground = this.track.locate(this.camera.camera.position.x, this.camera.camera.position.z, -1, this.tp).y;
-    this.pipeline.render({ scene: this.world.scene, camera: this.camera.camera, sun: this.world.sun, atmosphere: this.world.sky.atmosphere, ground, simple: this.simple });
+    this.lightRoom();
+    this.pipeline.render({ scene: this.world.scene, camera: this.camera.camera, sun: this.world.sun, atmosphere: this.world.sky.atmosphere, ground, simple: this.simple, dt, inside: !!this.inCar, focus: this.racing || this.inCar ? 0 : 1, hero: hero ? { at: hero.group, half: hero.half, centre: hero.centre } : null, mirror: this.inCar ? { at: this.inCar.rearView, car: this.inCar.group, glass: mirrorMat } : null });
     this.frames++;
   }
+
+  /** The car being driven from inside, if any. */
+  private inCar: CarView | null = null;
+  private sitIn(v: CarView | null) {
+    if (v === this.inCar) return;
+    this.inCar?.drive(false);
+    v?.drive(true);
+    this.inCar = v;
+  }
+  /** The cabin keeps the same gentle light by day and by night. */
+  private lightRoom() { if (this.inCar) this.inCar.room = 0.95 / this.pipeline.grade.baseExposure; }
 
   private readonly simple = (on: boolean) => {
     if (!this.racing) this.showCar?.simple(on);
@@ -294,17 +351,20 @@ export class Game {
   };
 
   private showroomFrame(dt: number) {
-    const v = this.showCar!, g = this.track.gridSlot(0), at = this.track.locate(g.x, g.z, g.index, this.tp);
+    const inside = this.focus === 'cabin', v = this.showCar!, g = this.track.gridSlot(0), at = this.track.locate(g.x, g.z, g.index, this.tp);
     // A newly picked car rolls the last few metres onto its mark and settles on its springs.
     this.arrive = this.arrive < 0.004 ? 0 : damp(this.arrive, 0, 4.2, dt);
-    const pose: CarPose = { x: g.x - Math.sin(g.yaw) * this.arrive, y: at.y, z: g.z - Math.cos(g.yaw) * this.arrive, yaw: g.yaw, grade: at.grade, vf: this.arrive * 4.2, vl: 0, yawRate: 0, steer: 0.32, braking: false, boosting: false };
+    const pose: CarPose = { x: g.x - Math.sin(g.yaw) * this.arrive, y: at.y, z: g.z - Math.cos(g.yaw) * this.arrive, yaw: g.yaw, grade: at.grade, vf: this.arrive * 4.2, vl: 0, yawRate: 0, steer: inside ? 0.12 : 0.32, braking: false, boosting: this.flameFor > 0 };
+    this.flameFor = Math.max(0, this.flameFor - dt);
     v.update(pose, dt);
-    this.camera.showroom({ ...pose, x: g.x, z: g.z, height: v.spec.body.roof }, dt, this.pipeline.aspect, this.shift, this.drag, this.back);
+    this.sitIn(inside ? v : null);
+    if (inside) { this.camera.sit(v.seat, this.drag, dt, this.pipeline.aspect); v.instruments(this.dashState(v.spec, v.spec.idle, 0, 0, 1), dt); }
+    else this.camera.showroom({ ...pose, x: g.x, z: g.z, burn: 0, height: v.spec.body.roof }, dt, this.pipeline.aspect, this.shift, this.drag, this.back, this.focus);
     this.drag = 0;
     this.mirror(g.x, at.y, g.z, at, 1);
     this.lights([{ view: v, pose }]);
     this.pipeline.grade.speed = 0;
-    this.audio.update({ ...this.ears(0, 0), rpm: 0, throttle: 0, shifting: false, speed: 0, slip: 0, braking: false, offRoad: false, boost: false, active: false, rivals: [] }, dt);
+    this.audio.update({ ...this.ears(0, 0), rpm: 0, throttle: 0, shifting: false, speed: 0, slip: 0, braking: false, offRoad: false, boost: 0, active: false, rivals: [] }, dt);
   }
 
   private raceFrame(dt: number) {
@@ -313,7 +373,7 @@ export class Game {
     if (this.view) this.simulate(dt, now, started);
 
     // Five reds come on one at a time, then all go out together.
-    const lit = started ? 0 : clamp(Math.ceil((4000 - toStart) / 700), 0, 5);
+    const lit = started || this.track.def.free ? 0 : clamp(Math.ceil((4000 - toStart) / 700), 0, 5);
     if (lit !== this.lit) {
       if (lit > this.lit && lit > 0) this.audio.beep(520, 0.16);
       if (started && this.lit > 0) this.audio.beep(1040, 0.5);
@@ -330,9 +390,9 @@ export class Game {
     }
     for (const [id, r] of this.remotes) {
       const n = r.car.net, q = r.car.pose;
-      const at = this.track.locate(q.x, q.z, r.car.hint, this.tp);
+      const at = this.track.locate(q.x, q.z, r.car.hint, this.tp), g = this.track.ground(q.x, q.z, at, this.land), sn = Math.sin(q.yaw), cs = Math.cos(q.yaw);
       r.car.hint = at.index;
-      Object.assign(r.pose, { x: q.x, y: at.y, z: q.z, yaw: q.yaw, grade: at.grade * (Math.sin(q.yaw) * at.tx + Math.cos(q.yaw) * at.tz), vf: n.vf, vl: n.vl, yawRate: n.yawRate, steer: n.steer, braking: !!(n.flags & FLAG.brake), boosting: !!(n.flags & FLAG.boost) });
+      Object.assign(r.pose, { x: q.x, y: g.y, z: q.z, yaw: q.yaw, grade: g.dx * sn + g.dz * cs, bank: g.dx * cs - g.dz * sn, vf: n.vf, vl: n.vl, yawRate: n.yawRate, steer: n.steer, braking: !!(n.flags & FLAG.brake), boosting: !!(n.flags & FLAG.boost) });
       r.view.update(r.pose, dt);
       this.emit(id, r.view, r.pose, n.slip, !!(n.flags & FLAG.offRoad), dt);
       active.push({ view: r.view, pose: r.pose });
@@ -342,10 +402,16 @@ export class Game {
     const subject = this.view ? this.subject() : this.leaderSubject();
     if (subject) {
       // On the grid the camera sweeps round the car and settles behind it before the lights.
-      this.camera.follow(subject, dt, this.pipeline.aspect, this.view ? clamp((toStart - 2600) / 3200, 0, 1) : 0);
+      const intro = this.view && !this.track.def.free ? clamp((toStart - 2600) / 3200, 0, 1) : 0, inside = !!this.view && this.camera.mode === 'driver' && !intro;
+      this.sitIn(inside ? this.view : null);
+      if (inside) {
+        const c = this.car, p = this.ownPose();
+        this.camera.ride(this.view!.seat, { ...p, burn: this.view!.burn, height: 0 }, c.braking ? 1 : 0, this.input.glance, dt, this.pipeline.aspect);
+        this.view!.instruments(this.dashState(this.tuned!, c.rpm, Math.abs(c.vf) * 3.6, c.gear, c.boost), dt);
+      } else this.camera.follow(subject, dt, this.pipeline.aspect, intro);
       const at = this.track.locate(subject.x, subject.z, -1, this.tp);
       this.mirror(subject.x, at.y, subject.z, at, 0.2);
-      this.pipeline.grade.speed = clamp((Math.abs(subject.vf) - 28) / 55, 0, 1) + (subject.boosting ? 0.35 : 0);
+      this.pipeline.grade.speed = clamp((Math.abs(subject.vf) - 28) / 55, 0, 1) + subject.burn * 0.35;
     }
     this.lights(active);
     this.labels();
@@ -354,7 +420,7 @@ export class Game {
     const sub = subject ?? { yaw: 0, vf: 0, vl: 0 }, sn = Math.sin(sub.yaw), cs = Math.cos(sub.yaw);
     this.audio.update({
       ...this.ears(sub.vf * sn + sub.vl * cs, sub.vf * cs - sub.vl * sn), rpm: this.view ? c.rpm : 0, throttle: c.gear === -1 ? this.controls.brake : this.controls.throttle, shifting: c.shift > 0,
-      speed: Math.abs(c.vf), slip: Math.max(c.slipF * 0.7, c.slipR), braking: c.braking, offRoad: c.offRoad, boost: c.boosting, active: !!this.view && !this.paused,
+      speed: Math.abs(c.vf), slip: Math.max(c.slipF * 0.7, c.slipR), braking: c.braking, offRoad: c.offRoad, boost: this.view?.burn ?? 0, active: !!this.view && !this.paused,
       rivals: this.paused ? [] : [...this.remotes].map(([id, r]) => {
         const p = r.pose, a = Math.sin(p.yaw), b = Math.cos(p.yaw);
         return { id, car: r.view.spec.id, x: p.x, z: p.z, vx: p.vf * a + p.vl * b, vz: p.vf * b - p.vl * a, speed: Math.abs(p.vf), braking: p.braking, slip: r.car.net.slip };
@@ -362,16 +428,25 @@ export class Game {
     }, dt);
   }
 
+  private dashState(spec: CarSpec, rpm: number, kmh: number, gear: number, boost: number): DashState {
+    const d = this.track.def, c = this.car;
+    return { rpm, redline: spec.redline, kmh, gear, boost, topKmh: Math.cbrt(spec.power / spec.drag) * 3.6, line1: d.name, line2: this.nowPlaying, map: d.free ? [] : this.outline, at: this.racing ? { x: c.x, z: c.z, yaw: c.yaw } : null, electric: !spec.cylinders };
+  }
+
   /** Where the player listens from. */
   private ears(vx: number, vz: number) {
     const cam = this.camera.camera, m = cam.matrixWorld.elements;
-    return { ear: { x: cam.position.x, z: cam.position.z, rightX: m[0]!, rightZ: m[2]!, vx, vz }, wet: G.uWetness.value, rain: G.uRain.value };
+    return { scene: this.world.scenery(cam.position), ear: { x: cam.position.x, z: cam.position.z, rightX: m[0]!, rightZ: m[2]!, vx, vz }, wet: G.uWetness.value, rain: G.uRain.value };
   }
 
   private simulate(dt: number, now: number, started: boolean) {
-    const c = this.car, spec = this.view!.spec, input = this.controls, others = [...this.remotes.values()].map((r) => ({ ...r.car.pose, vf: r.car.net.vf, vl: r.car.net.vl }));
+    const c = this.car, spec = this.tuned!, input = this.controls, others = [...this.remotes.values()].map((r) => ({ ...r.car.pose, vf: r.car.net.vf, vl: r.car.net.vl }));
     this.input.read(input);
-    if (this.paused) Object.assign(input, NO_INPUT, { brake: 0.4 });
+    const mode = DRIVING[this.settings.driving];
+    input.assist = mode.help;
+    input.pace = mode.brake ? this.pace : null;
+    // Slow down and hold; the brake pedal would become reverse once the car has stopped.
+    if (this.paused) Object.assign(input, NO_INPUT, c.vf > 1.5 ? { brake: 0.4 } : { handbrake: true });
     if (!started) {
       // Held on the grid; the engine still answers the throttle.
       c.rpm = lerp(c.rpm, spec.idle + input.throttle * spec.redline * 0.55, 1 - Math.exp(-6 * dt));
@@ -381,15 +456,21 @@ export class Game {
       while (this.accumulator >= PHYSICS_DT) {
         this.accumulator -= PHYSICS_DT;
         this.prev.x = c.x; this.prev.z = c.z; this.prev.yaw = c.yaw;
-        if (this.coolDown) { this.coolDown.drive(c, others, PHYSICS_DT, input); input.throttle *= 0.55; input.boost = false; }
+        if (this.coolDown) { input.assist = 0; this.coolDown.drive(c, others, PHYSICS_DT, input); input.throttle *= 0.55; input.boost = false; }
         stepCar(c, spec, input, this.track, PHYSICS_DT);
         for (const o of others) collideCar(c, o);
+        if (this.track.def.free) this.bump(c);
         if (c.hit > 1.5) {
           this.camera.kick(c.hit * 0.05);
+          this.input.rumble(clamp(c.hit / 14, 0.2, 1), 180);
           this.audio.hit(c.hit);
           this.effects.impact(this.vec.set(c.x, c.y + 0.5, c.z), c.hit, this.ownPose().vf * Math.sin(c.yaw), c.vf * Math.cos(c.yaw));
         }
       }
+    }
+    if (started && !this.paused) {
+      const slip = Math.max(c.slipR, c.slipF * 0.6), buzz = c.offRoad && c.vf > 6 ? 0.28 : slip > 0.25 ? slip * 0.22 : 0;
+      if (buzz) this.input.rumble(buzz, 60);
     }
     this.track.locate(c.x, c.z, c.hint, this.tp);
     this.progress!.update(this.tp.s, now - this.room!.startAt);
@@ -403,17 +484,29 @@ export class Game {
     }
   }
 
+  /** Trees, rocks and houses on the open road are solid. */
+  private bump(c: CarState) {
+    if (Math.abs(this.track.locate(c.x, c.z, c.hint, this.tp).lateral) < this.track.barrier) return;
+    for (const t of this.world.trunksNear(c.x, c.z)) for (const end of [1.25, 0, -1.25]) {
+      const px = c.x + Math.sin(c.yaw) * end, pz = c.z + Math.cos(c.yaw) * end, dx = px - t.x, dz = pz - t.z, d = Math.hypot(dx, dz), over = t.r + 0.95 - d;
+      if (over <= 0 || d < 1e-3) continue;
+      const nx = dx / d, nz = dz / d, v = worldVelocity(c), vn = v.x * nx + v.z * nz;
+      c.x += nx * over; c.z += nz * over;
+      if (vn < 0) { const s = Math.sin(c.yaw), k = Math.cos(c.yaw), j = -vn * 1.25; c.vf += j * (nx * s + nz * k); c.vl += j * (nx * k - nz * s); c.yawRate = clamp(c.yawRate * 0.5 + end * (nx * k - nz * s) * -vn * 0.06, -2, 2); c.hit = Math.max(c.hit, -vn); }
+    }
+  }
+
   /** Own car, interpolated between physics steps so motion is smooth at any refresh rate. */
   private ownPose(): CarPose {
     const c = this.car, a = clamp(this.accumulator / PHYSICS_DT, 0, 1);
     const x = lerp(this.prev.x, c.x, a), z = lerp(this.prev.z, c.z, a), yaw = this.prev.yaw + wrapAngle(c.yaw - this.prev.yaw) * a;
-    const at = this.track.locate(x, z, c.hint, this.tp);
-    return { x, y: at.y, z, yaw, grade: at.grade * (Math.sin(yaw) * at.tx + Math.cos(yaw) * at.tz), vf: c.vf, vl: c.vl, yawRate: c.yawRate, steer: c.steer, braking: c.braking, boosting: c.boosting };
+    const g = this.track.ground(x, z, this.track.locate(x, z, c.hint, this.tp), this.land), sn = Math.sin(yaw), cs = Math.cos(yaw);
+    return { x, y: g.y, z, yaw, grade: g.dx * sn + g.dz * cs, bank: g.dx * cs - g.dz * sn, vf: c.vf, vl: c.vl, yawRate: c.yawRate, steer: c.steer, braking: c.braking, boosting: c.boosting };
   }
-  private subject(): CameraSubject { return { ...this.ownPose(), height: this.view!.spec.body.roof }; }
+  private subject(): CameraSubject { return { ...this.ownPose(), burn: this.view!.burn, height: this.view!.spec.body.roof }; }
   private leaderSubject(): CameraSubject | null {
     const lead = [...this.remotes.values()].sort((a, b) => b.car.net.distance - a.car.net.distance)[0];
-    return lead ? { ...lead.pose, height: lead.view.spec.body.roof } : null;
+    return lead ? { ...lead.pose, burn: lead.view.burn, height: lead.view.spec.body.roof } : null;
   }
 
   /** Lay the reflection plane on the road under a point. */
@@ -426,18 +519,20 @@ export class Game {
     const eye = this.camera.camera.position, near = cars.map((c) => ({ ...c, d: (c.pose.x - eye.x) ** 2 + (c.pose.z - eye.z) ** 2 })).sort((a, b) => a.d - b.d);
     for (const c of near) c.view.setDistance(Math.sqrt(c.d));
     let cone = 0;
-    const night = this.world.track.def.sky === 'dusk' ? 0.4 : 1;
+    const night = Math.max(0.06, this.world.sky.dark, this.world.underground(eye));
+    // Away from street lamps the headlights are all there is. Thick mist would turn their beams into a wall, so they thin out in it.
+    const country = this.track.def.urban === 0 ? 2.4 : 1, beam = 7 * night * Math.min(1, 0.0035 / this.world.sky.atmosphere.density) * (1 - 0.8 * this.world.underground(eye));
     for (let i = 0; i < MAX_HEADLIGHTS; i++) {
       const c = near[i], P = G.uHeadPos.value[i]!, D = G.uHeadDir.value[i]!;
       if (!c || c.d > 150 ** 2) { P.set(0, 0, 0, 0); continue; }
       const p = c.pose, dir = this.vec.set(Math.sin(p.yaw), p.grade - 0.055, Math.cos(p.yaw)).normalize().clone();
       const [l, r] = c.view.geo.headPos, a = c.view.toWorld(l!), b = c.view.toWorld(r!);
-      P.set((a.x + b.x) / 2, (a.y + b.y) / 2 + 0.1, (a.z + b.z) / 2, 11 * (0.45 + 0.55 * night));
+      P.set((a.x + b.x) / 2, (a.y + b.y) / 2 + 0.1, (a.z + b.z) / 2, 11 * country * (0.15 + 0.85 * night));
       D.set(dir.x, dir.y, dir.z, 0);
       if (i < 3) for (const h of [a, b]) {
         G.uConePos.value[cone]!.set(h.x, h.y, h.z, 30);
         G.uConeDir.value[cone]!.set(dir.x, dir.y, dir.z, Math.cos(0.17));
-        G.uConeColor.value[cone]!.set(1, 0.95, 0.86, 0).multiplyScalar(7 * night);
+        G.uConeColor.value[cone]!.set(1, 0.95, 0.86, 0).multiplyScalar(beam).setW(c.view === this.inCar ? 0.88 : 0);
         cone++;
       }
     }
@@ -448,8 +543,8 @@ export class Game {
     if (dt <= 0) return;
     const s = Math.sin(p.yaw), k = Math.cos(p.yaw);
     this.effects.car({
-      id, trailAt: view.geo.exhausts.map((e) => view.toWorld(e)), rear: view.geo.hubs.slice(2).map((h) => view.toWorld(new THREE.Vector3(h.x, 0.12, h.z - 0.3))),
-      vx: p.vf * s + p.vl * k, vz: p.vf * k - p.vl * s, speed: Math.hypot(p.vf, p.vl), slip, boosting: p.boosting, offRoad,
+      id, pipes: view.spec.cylinders ? view.exhausts.map((e) => view.toWorld(e)) : [], rear: view.hubs.slice(2).map((h) => view.toWorld(new THREE.Vector3(h.x, 0.12, h.z - 0.3))),
+      vx: p.vf * s + p.vl * k, vz: p.vf * k - p.vl * s, speed: Math.hypot(p.vf, p.vl), slip, burn: view.burn, offRoad,
     }, dt);
   }
 
@@ -466,7 +561,7 @@ export class Game {
   }
 
   private hud(now: number): HudState {
-    const c = this.car, p = this.progress, room = this.room!, spec = this.view?.spec;
+    const c = this.car, p = this.progress, room = this.room!, spec = this.tuned;
     const list = [...this.remotes].map(([id, r]) => ({ id, name: r.name, you: false, d: r.car.net.distance, finished: !!(r.car.net.flags & FLAG.finished) }));
     if (this.view) list.push({ id: this.you, name: this.settings.profile.name, you: true, d: p!.distance, finished: p!.finished });
     list.sort((a, b) => b.d - a.d);
@@ -476,16 +571,24 @@ export class Game {
       speedKmh: Math.abs(c.vf) * 3.6, gear: c.gear, rpm: c.rpm, redline: spec?.redline ?? 1, boost: c.boost, boosting: c.boosting,
       position: list.findIndex((x) => x.you) + 1, total: list.length, lap: Math.min((p?.laps ?? 0) + 1, room.config.laps), laps: room.config.laps,
       lapMs: raceMs > 0 ? (p?.currentLapMs(raceMs) ?? 0) : 0, bestMs: p?.bestLapMs ?? 0, lastMs: p?.lastLapMs ?? 0,
-      countdown: raceMs < 0 ? Math.ceil(-raceMs / 1000) : 0,
-      wrongWay: !!this.view && Math.sin(c.yaw) * at.tx + Math.cos(c.yaw) * at.tz < -0.35 && c.vf > 4,
-      finished: !!p?.finished,
+      countdown: raceMs < 0 && !this.track.def.free ? Math.ceil(-raceMs / 1000) : 0,
+      wrongWay: !!this.view && !this.track.def.free && Math.sin(c.yaw) * at.tx + Math.cos(c.yaw) * at.tz < -0.35 && c.vf > 4,
+      finished: !!p?.finished, free: !!this.track.def.free,
       standings: list.map((x) => ({ id: x.id, name: x.name, you: x.you, gapM: x.d - mine, finished: x.finished })),
       cars: [...[...this.remotes.values()].map((r) => ({ x: r.pose.x, z: r.pose.z, you: false })), ...(this.view ? [{ x: c.x, z: c.z, you: true }] : [])],
       rtt: this.transport?.rtt ?? 0, ownSpeed: Math.max(12, Math.abs(c.vf)),
-      lights: Math.max(0, this.lit), go: raceMs >= 0 && raceMs < 1100,
+      lights: Math.max(0, this.lit), go: raceMs >= 0 && raceMs < 1100 && !this.track.def.free,
     };
   }
 
+  private readonly pictures = new Map<string, string>();
+  /** A small cut-out picture of a car as someone built it. */
+  picture(car: string, build: Build) {
+    const key = car + JSON.stringify(build);
+    let p = this.pictures.get(key);
+    if (!p) this.pictures.set(key, (p = picture(this.pipeline.renderer, this.world.scene.environment, car, build).toDataURL('image/webp', 0.88)));
+    return p;
+  }
   get trackShape() { return this.track; }
   /** For automated checks and the performance readout. */
   get stats() {

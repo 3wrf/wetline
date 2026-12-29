@@ -22,7 +22,16 @@ export interface Site {
   lit: boolean;
   place(s: number, lat: number, extra?: Partial<Placement>): Placement;
   startZone(s: number): boolean;
+  /** Things drawn only at some distance from the eye: detail close by, stand-ins further off. */
+  lod: Lod[];
+  /** Tree trunks a car can run into on the open road. */
+  trunks: { x: number; z: number; r: number }[];
+  /** Ground already built on, so nothing grows or stands in it. */
+  taken: { x: number; z: number; r: number }[];
+  /** Moving scenery. */
+  live: ((dt: number, eye: THREE.Vector3) => void)[];
 }
+export interface Lod { object: THREE.Object3D; x: number; z: number; from: number; to: number; /** Middle of the larger square that stands in for this one from `far` metres on. */ block?: { x: number; z: number; far: number } }
 
 /** Coloured parts merged into one geometry, so each prop is one draw call. */
 export type Part = { g: THREE.BufferGeometry; at?: [number, number, number]; rot?: [number, number, number]; color?: string };

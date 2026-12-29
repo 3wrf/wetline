@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { startServer, type RunningServer } from '../server/src/server.ts';
+import { PROTOCOL_VERSION } from '../shared/src/constants.ts';
+import { stockBuild } from '../shared/src/vehicle/build.ts';
 import { decode, encodeState } from '../shared/src/net/codec.ts';
 import type { ClientMessage, NetCar, ServerMessage, Snapshot } from '../shared/src/net/protocol.ts';
 import { loadTrack } from '../shared/src/track/track.ts';
@@ -20,10 +22,11 @@ class Client {
       if (m && 'snapshot' in m) this.snaps.push(m.snapshot);
     });
   }
-  static async open(name: string, car: string) {
-    const c = new Client(new WebSocket(`ws://localhost:${server.port}/ws`));
+  static async open(name: string, car: string, guest = false) {
+    const up = guest ? null : await fetch(`http://localhost:${server.port}/api/signup`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, password: 'test-pass' }) });
+    const c = new Client(new WebSocket(`ws://localhost:${server.port}/ws`, { headers: up ? { cookie: up.headers.get('set-cookie')!.split(';')[0]! } : {} }));
     await new Promise((ok, no) => { c.ws.once('open', ok); c.ws.once('error', no); });
-    c.send({ type: 'hello', version: 1, profile: { name, car, paint: '#334455' } });
+    c.send({ type: 'hello', version: PROTOCOL_VERSION, profile: { name, car, build: { ...stockBuild(car), paint: '#334455' } } });
     await c.wait('welcome');
     return c;
   }
@@ -39,7 +42,7 @@ class Client {
 }
 
 it('lets two players meet in a room, race, and see each other move', async () => {
-  const a = await Client.open('Ada', 'zephyr-lm'), b = await Client.open('Bo', 'kestrel-r');
+  const a = await Client.open('Ada', 'zephyr-lm'), b = await Client.open('Bob', 'kestrel-r');
   a.send({ type: 'create', config: { track: 'foundry', laps: 1, bots: 0 } });
   const code = (await a.wait('room')).room.code;
   const listed = (await (await fetch(`http://localhost:${server.port}/api/rooms`)).json()) as { code: string }[];
@@ -47,7 +50,7 @@ it('lets two players meet in a room, race, and see each other move', async () =>
   b.send({ type: 'join', code: code.toLowerCase() });
   const you = (await b.wait('joined')).you;
   const full = await a.wait('room', (m) => m.room.entrants.length === 2);
-  expect(full.room.entrants.map((e) => [e.name, e.car])).toEqual([['Ada', 'zephyr-lm'], ['Bo', 'kestrel-r']]);
+  expect(full.room.entrants.map((e) => [e.name, e.car])).toEqual([['Ada', 'zephyr-lm'], ['Bob', 'kestrel-r']]);
 
   a.send({ type: 'start' });
   const race = (await b.wait('room', (m) => m.room.phase === 'racing')).room;
@@ -73,7 +76,7 @@ it('lets two players meet in a room, race, and see each other move', async () =>
 }, 15_000);
 
 it('answers bad input without falling over', async () => {
-  const c = await Client.open('Cy', 'nope');
+  const c = await Client.open('Cyd', 'nope');
   c.ws.send('not json'); c.ws.send('null'); c.ws.send(new Uint8Array(500));
   c.send({ type: 'join', code: 'ZZZZ' });
   expect((await c.wait('error')).message).toMatch(/No room/);
@@ -83,6 +86,27 @@ it('answers bad input without falling over', async () => {
   c.ws.close();
 });
 
+it('keeps guests out of online rooms and pays those who race there', async () => {
+  const g = await Client.open('Ada', 'kestrel-r', true);
+  g.send({ type: 'create', config: {} });
+  expect((await g.wait('error')).message).toMatch(/Log in/);
+  const a = await Client.open('Dina', 'kestrel-r'), b = await Client.open('Eli', 'kestrel-r');
+  a.send({ type: 'create', config: { track: 'foundry', laps: 1, bots: 0 } });
+  const room = (await a.wait('room')).room;
+  // A forged name does not stick.
+  a.send({ type: 'profile', profile: { name: 'Eli', car: 'zephyr-lm', build: stockBuild('zephyr-lm') } });
+  expect((await a.wait('room', (m) => m.room.entrants[0]!.car === 'zephyr-lm')).room.entrants[0]).toMatchObject({ name: 'Dina', who: { id: 'dina', level: 1 } });
+  b.send({ type: 'join', code: room.code });
+  await a.wait('room', (m) => m.room.entrants.length === 2);
+  const live = server.lobby.find(room.code)!, ids = live.state().entrants.map((e) => e.id);
+  live.onResults!([{ id: ids[1]!, name: '', car: '', bot: false, timeMs: 90_000, bestLapMs: 0, laps: 1 }, { id: ids[0]!, name: '', car: '', bot: false, timeMs: 0, bestLapMs: 0, laps: 0 }]);
+  const paid = await b.wait('reward');
+  expect(paid.me).toMatchObject({ name: 'Eli', wins: 1, onlineWins: 1, races: 1, money: paid.money });
+  await new Promise((r) => setTimeout(r, 60));
+  expect(a.log.some((m) => m.type === 'reward')).toBe(false);
+  for (const c of [a, b, g]) c.ws.close();
+}, 15_000);
+
 it('sends a sound once, then only confirms it is unchanged', async () => {
   const s = await startServer({ port: 0, staticDir: fileURLToPath(new URL('../client/public', import.meta.url)) });
   try {
@@ -90,5 +114,19 @@ it('sends a sound once, then only confirms it is unchanged', async () => {
     expect(first.headers.get('content-type')).toBe('audio/flac');
     expect((await first.arrayBuffer()).byteLength).toBe(Number(first.headers.get('content-length')));
     expect((await fetch(url, { headers: { 'if-none-match': etag } })).status).toBe(304);
+  } finally { await s.close(); }
+});
+
+it('serves songs as sound, whole or in the pieces a browser asks for', async () => {
+  const s = await startServer({ port: 0, staticDir: 'client/public' });
+  try {
+    const url = `http://localhost:${s.port}/music/deja-vu.mp3`, whole = await fetch(url), size = (await whole.arrayBuffer()).byteLength;
+    expect(whole.headers.get('content-type')).toBe('audio/mpeg');
+    expect(size).toBeGreaterThan(100_000);
+    const get = async (range: string) => { const r = await fetch(url, { headers: { range } }); return [r.status, r.headers.get('content-range'), (await r.arrayBuffer()).byteLength]; };
+    expect(await get('bytes=0-99')).toEqual([206, `bytes 0-99/${size}`, 100]);
+    expect(await get('bytes=1000-')).toEqual([206, `bytes 1000-${size - 1}/${size}`, size - 1000]);
+    expect(await get('bytes=-50')).toEqual([206, `bytes ${size - 50}-${size - 1}/${size}`, 50]);
+    expect((await get(`bytes=${size + 5}-`))[0]).toBe(416);
   } finally { await s.close(); }
 });

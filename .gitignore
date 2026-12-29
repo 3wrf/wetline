@@ -1,4 +1,6 @@
 node_modules/
+# Accounts and the owner's key, when the game runs at home.
+data/
 dist/
 *.log
 .env

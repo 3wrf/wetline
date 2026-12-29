@@ -1,16 +1,19 @@
 import { clamp, damp, lerp } from '@shared/math.ts';
 import type { CarSpec } from '@shared/vehicle/cars.ts';
 import { getCar } from '@shared/vehicle/cars.ts';
+import { Ambience, type Scene } from './ambience.ts';
 import type { Sweep } from './engineCore.ts';
 import workletUrl from './engineWorklet.ts?worker&url';
 import { VOICES, type Voice } from './voices.ts';
 
-export interface EngineInput { rpm: number; throttle: number; shifting: boolean; boost: boolean }
+export interface EngineInput { rpm: number; throttle: number; shifting: boolean; /** 0 to 1: how far the boost has come alight. */ boost: number }
 export interface RivalSound { id: number; car: string; x: number; z: number; vx: number; vz: number; speed: number; braking: boolean; slip: number }
 export interface SoundFrame extends EngineInput {
   active: boolean; speed: number; slip: number; braking: boolean; offRoad: boolean; wet: number; rain: number;
   ear: { x: number; z: number; rightX: number; rightZ: number; vx: number; vz: number };
   rivals: RivalSound[];
+  /** Nature round the car. */
+  scene: Scene;
 }
 type Meta = Record<string, { rate: number; marks: number[] }>;
 const BASE = `${import.meta.env.BASE_URL}audio/`;
@@ -29,8 +32,6 @@ class EngineVoice {
   private lastLoad = 0;
   private popAt = 0;
   private overrun = 0;
-  private topHz = 60;
-  private floor = 0.3;
 
   constructor(private readonly a: Audio, private readonly c: AudioContext, readonly spec: CarSpec, dest: AudioNode) {
     const v = (this.voice = VOICES[spec.id] ?? VOICES['vanta-gt']!);
@@ -63,27 +64,30 @@ class EngineVoice {
       }
     } else void a.bank(v.bank).then((b) => {
       if (this.dead) return;
-      this.topHz = b.top * v.top;
-      this.floor = b.floor;
       this.node = new AudioWorkletNode(c, 'engine', { numberOfInputs: 0, outputChannelCount: [1] });
-      this.node.port.postMessage({ on: b.on, off: b.off });
+      this.node.port.postMessage({ on: b.on, off: b.off, firing: v.firing, model: v.model });
       this.node.connect(this.pre);
     });
+    if (v.gearWhine) for (const [order, level] of [[11.3, 0.05], [18.7, 0.03]] as const) {
+      const o = c.createOscillator(), g = c.createGain();
+      o.type = 'triangle'; g.gain.value = level * v.gearWhine; o.connect(g).connect(this.pre); o.start();
+      this.whine.push({ osc: o, gain: g, order });
+    }
   }
   private dead = false;
 
   update(s: EngineInput, level: number, doppler: number, muffle: number, dt: number) {
     const c = this.c, t = c.currentTime, v = this.voice, spec = this.spec, r = clamp((s.rpm - spec.idle) / (spec.redline - spec.idle), 0, 1.04);
     const load = s.shifting ? 0 : clamp(s.throttle, 0, 1);
-    // Recordings stop short of idle, so the lowest revs map onto the lowest clean cycles.
-    const hz = this.topHz * lerp(this.floor, 1, r) * doppler;
+    // Two turns of the crank to a cycle, so this is the pitch the real engine would have.
+    const hz = (s.rpm / 120) * doppler;
     if (this.node) {
       this.node.parameters.get('hz')!.setTargetAtTime(hz, t, 0.012);
       this.node.parameters.get('load')!.setTargetAtTime(load, t, 0.03);
     }
     for (const w of this.whine) w.osc.frequency.setTargetAtTime(clamp((s.rpm / 60) * w.order * doppler, 8, 15000), t, 0.03);
-    if (this.whine.length) level *= clamp(s.rpm / 2500, 0, 1) * (0.35 + 0.65 * load);
-    this.pre.gain.setTargetAtTime(v.drive * (0.45 + 0.55 * load) * (s.boost ? 1.2 : 1), t, 0.04);
+    if (!v.firing) level *= clamp(s.rpm / 2500, 0, 1) * (0.35 + 0.65 * load);
+    this.pre.gain.setTargetAtTime(v.drive * (0.45 + 0.55 * load) * (1 + 0.2 * s.boost), t, 0.04);
     this.tone.frequency.setTargetAtTime(Math.min(16000, (900 + 1800 * r + load * (3200 + 7000 * r)) * muffle), t, 0.05);
     this.out.gain.setTargetAtTime(level * v.level * (0.42 + 0.2 * r + 0.38 * load), t, 0.04);
 
@@ -139,11 +143,14 @@ export class Audio {
   private engine: EngineVoice | null = null;
   private readonly rivals = new Map<number, Rival>();
   private meta: Promise<Meta> | null = null;
-  private readonly banks = new Map<string, Promise<{ on: Sweep; off: Sweep; top: number; floor: number }>>();
+  private readonly banks = new Map<string, Promise<{ on: Sweep; off: Sweep }>>();
   private readonly buffers = new Map<string, AudioBuffer>();
   private readonly noises = new Map<string, AudioBufferSourceNode>();
-  private layers: Partial<Record<'skid' | 'burnout' | 'gravel' | 'wind' | 'buffet' | 'spray' | 'roll' | 'rain', { gain: GainNode; filter: BiquadFilterNode; source: AudioBufferSourceNode }>> = {};
+  private layers: Partial<Record<'skid' | 'burnout' | 'gravel' | 'wind' | 'buffet' | 'spray' | 'roll' | 'rain' | 'jet', { gain: GainNode; filter: BiquadFilterNode; source: AudioBufferSourceNode }>> = {};
   private urban = 0;
+  private ambience: Ambience | null = null;
+  private tunnelSend!: GainNode;
+  private under = 0;
   private lastHit = 0;
   private demo: { t: number; engine: EngineVoice } | null = null;
   private ready: Promise<void> = new Promise(() => {});
@@ -165,6 +172,19 @@ export class Audio {
     this.fx.connect(this.send).connect(this.room).connect(glue);
     glue.connect(this.master).connect(limit).connect(c.destination);
     this.setSpace(this.urban);
+    // The tunnel: hard walls close by and a tail that rolls away down the bore.
+    const bore = c.createConvolver(), n = Math.round(2.6 * c.sampleRate), ir = c.createBuffer(2, n, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = ir.getChannelData(ch);
+      let low = 0;
+      for (let i = 0; i < n; i++) { const t = i / n; low += (Math.random() * 2 - 1 - low) * (0.5 - 0.4 * t); d[i] = i < 0.014 * c.sampleRate ? 0 : low * Math.exp(-5 * t) * (1 + 0.5 * Math.sin(i * 0.031 + ch)); }
+      for (let k = 0; k < 9; k++) d[Math.floor((0.016 + 0.024 * k + Math.random() * 0.006) * c.sampleRate)]! += (k % 2 ? -1 : 1) * 0.8 * 0.78 ** k;
+    }
+    bore.buffer = ir;
+    this.tunnelSend = c.createGain();
+    this.tunnelSend.gain.value = 0;
+    this.fx.connect(this.tunnelSend).connect(bore).connect(glue);
+    this.ambience = new Ambience(c, glue);
 
     const layer = (name: keyof Audio['layers'], source: AudioBufferSourceNode, type: BiquadFilterType, f: number, q: number) => {
       const filter = c.createBiquadFilter(), gain = c.createGain();
@@ -176,6 +196,7 @@ export class Audio {
     layer('buffet', this.noise('brown'), 'lowpass', 120, 0.7);
     layer('spray', this.noise('white'), 'bandpass', 3800, 0.5);
     layer('roll', this.noise('brown'), 'bandpass', 190, 0.8);
+    layer('jet', this.noise('brown'), 'bandpass', 160, 0.6);
     layer('rain', this.noise('pink'), 'highpass', 1800, 0.3);
     this.ready = c.audioWorklet.addModule(workletUrl);
     this.ready.catch((e) => console.error('Engine sound unavailable', e));
@@ -191,6 +212,14 @@ export class Audio {
   setVolume(v: number) {
     this.volume = v;
     if (this.ctx) this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
+  }
+
+  /** 1 inside the road tunnel, where every sound comes back off the walls. */
+  setTunnel(k: number) {
+    if (Math.abs(k - this.under) < 0.01 && k !== 0 && k !== 1) return;
+    if (k === this.under) return;
+    this.under = k;
+    if (this.ctx) this.tunnelSend.gain.setTargetAtTime(k * 0.5, this.ctx.currentTime, 0.08);
   }
 
   /** Echo: tight slap off city walls, or a faint open-air tail. */
@@ -253,11 +282,10 @@ export class Audio {
         const b = await this.load(n), k = b.sampleRate / m[n]!.rate;
         return { data: b.getChannelData(0), marks: Float32Array.from(m[n]!.marks, (x) => x * k) };
       };
-      const off = await sweep(`${name}_off`), on = m[`${name}_on`] ? await sweep(`${name}_on`) : off;
+      const has = (k: string) => (m[`${name}_${k}`] ? sweep(`${name}_${k}`) : null);
+      const up = await has('on'), down = await has('off'), on = (up ?? down)!, off = (down ?? up)!;
       await this.ready;
-      const hz = (s: Sweep, i: number, j: number) => ((j - i) * this.ctx!.sampleRate) / (s.marks[j]! - s.marks[i]!);
-      const n = on.marks.length - 1, ends = [hz(on, 0, 8), hz(on, n - 8, n)].sort((x, y) => x - y), top = ends[1]!;
-      return { on, off, top, floor: clamp((ends[0]! / top) * 0.72, 0.2, 0.42) };
+      return { on, off };
     })()));
     return p;
   }
@@ -281,6 +309,7 @@ export class Audio {
     const c = this.ctx;
     if (!c || dt <= 0) { if (c) this.quiet(); return; }
     const t = c.currentTime, on = s.active ? 1 : 0, L = this.layers;
+    this.ambience?.update(s.scene, s.speed, this.under, dt);
     const set = (k: keyof Audio['layers'], gain: number, freq?: number, rate?: number) => {
       const l = L[k];
       if (!l) return;
@@ -298,6 +327,7 @@ export class Audio {
     set('wind', on * k ** 2 * 0.5 * gust, 350 + v * 17);
     set('buffet', on * k ** 2.2 * 0.5 * gust, 70 + v * 1.6);
     set('roll', on * clamp(v / 50, 0, 1) * 0.3, 120 + v * 5);
+    set('jet', on * s.boost ** 1.4 * 0.55 * gust, 150 + 260 * s.boost);
     set('spray', on * s.wet * clamp(v / 40, 0, 1) * (0.09 + 0.16 * slip), 2600 + v * 45);
     set('rain', s.rain * (on ? 0.05 : 0.09), 1800);
 
@@ -306,7 +336,7 @@ export class Audio {
       d.t += dt;
       const blip = (a: number, b: number) => (d.t > a && d.t < b ? 1 : 0), th = Math.max(blip(0.25, 0.55), blip(1.0, 1.75));
       this.demoRpm = damp(d.t < 0 ? spec.idle : this.demoRpm, th ? spec.redline * 0.97 : spec.idle, th ? 3.4 : 2.4, dt);
-      d.engine.update({ rpm: this.demoRpm, throttle: th, shifting: false, boost: false }, clamp(1 - (d.t - 2.4) / 1.1, 0, 1) * 0.5, 1, 1, dt);
+      d.engine.update({ rpm: this.demoRpm, throttle: th, shifting: false, boost: 0 }, clamp(1 - (d.t - 2.4) / 1.1, 0, 1) * 0.5, 1, 1, dt);
       if (d.t > 3.8) { d.engine.stop(); this.demo = null; }
     }
     this.updateRivals(s, dt);
@@ -334,7 +364,7 @@ export class Audio {
       v.load = damp(v.load, r.braking || acc < -1.5 ? 0 : 1, 9, dt);
       const gear = this.gearing(spec, r.speed);
       const level = 0.55 / (1 + (d / 9) ** 1.5);
-      v.engine.update({ rpm: gear, throttle: v.load, shifting: false, boost: false }, level, doppler, 1 / (1 + d / 60), dt);
+      v.engine.update({ rpm: gear, throttle: v.load, shifting: false, boost: 0 }, level, doppler, 1 / (1 + d / 60), dt);
       v.pan.pan.setTargetAtTime(clamp((dx * e.rightX + dz * e.rightZ) * clamp(d / 5, 0, 1) * 0.85, -1, 1), t, 0.05);
       v.squeal.gain.setTargetAtTime(r.slip ** 1.4 * level * (1 - 0.6 * s.wet) * 0.8, t, 0.06);
     }
@@ -348,6 +378,7 @@ export class Audio {
 
   private quiet() {
     const t = this.ctx!.currentTime;
+    this.ambience?.silence();
     for (const l of Object.values(this.layers)) l.gain.gain.setTargetAtTime(0, t, 0.05);
     this.engine?.out.gain.setTargetAtTime(0, t, 0.05);
     for (const r of this.rivals.values()) { r.engine.out.gain.setTargetAtTime(0, t, 0.05); r.squeal.gain.setTargetAtTime(0, t, 0.05); }

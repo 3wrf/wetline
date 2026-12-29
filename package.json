@@ -3,15 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Online 3D racing. Every car is free and unlocked.",
-  "engines": { "node": ">=22" },
+  "description": "Online 3D racing.",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "concurrently -k -n server,client -c yellow,cyan \"npm:dev:server\" \"npm:dev:client\"",
     "dev:client": "vite",
     "dev:server": "tsx watch server/src/index.ts",
     "build": "concurrently -n client,server \"npm:build:client\" \"npm:build:server\"",
     "build:client": "vite build",
-    "build:server": "esbuild server/src/index.ts --bundle --platform=node --format=esm --target=node22 --external:ws --outfile=dist/server/index.js",
+    "build:server": "esbuild server/src/index.ts --bundle --platform=node --format=esm --target=node22 --external:ws --external:pg --outfile=dist/server/index.js",
+    "owner": "node scripts/owner.mjs",
     "start": "node dist/server/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -22,11 +25,14 @@
   "dependencies": {
     "@fontsource/saira": "^6.0.1",
     "@fontsource/saira-condensed": "^6.0.1",
+    "pg": "^8.23.1",
     "three": "^0.188.0",
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
     "@types/three": "^0.188.0",
     "@types/ws": "^8.18.2",
     "concurrently": "^10.1.0",

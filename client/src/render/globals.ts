@@ -26,6 +26,16 @@ export const G = {
   uNoise: { value: noiseTexture() },
   uWetness: { value: 0 },
   uRain: { value: 0 },
+  /** How far the year has turned each way: snow, autumn, spring. All zero is summer. */
+  uSeason: { value: new THREE.Vector3() },
+  /** How brightly outdoor lamps burn: 0 by day. */
+  uLamps: { value: 1 },
+  /** The road tunnel, where no daylight reaches: its two ends, half width in the first w, and 1 in the second w where there is one. */
+  uTunnel: { value: v4(2) },
+  /** Towards the sun or moon, and the light in the open: what the sky gives, and what the sun adds. */
+  uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+  uSkyLight: { value: new THREE.Color(0.05, 0.06, 0.075) },
+  uSunLight: { value: new THREE.Color() },
 
   // Baked street and neon lighting: rgb irradiance, a = ground height. See lightField.ts.
   uLightField: { value: null as THREE.Texture | null },

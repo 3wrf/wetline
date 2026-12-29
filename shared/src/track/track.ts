@@ -1,6 +1,7 @@
 import { GRAVITY } from '../constants.ts';
 import { clamp, lerp, wrap } from '../math.ts';
 import type { CarSpec } from '../vehicle/cars.ts';
+import { Terrain } from './terrain.ts';
 import { getTrackDef, type TrackDef } from './tracks.ts';
 
 /** A position expressed in track space. `lateral` is positive to the left of travel. */
@@ -34,6 +35,10 @@ export class Track {
   /** Lateral offset of the racing line, and the line's own curvature. */
   readonly line: Float32Array;
   readonly lineCurvature: Float32Array;
+  /** Where the bridge and the tunnel begin and end, metres along the road. */
+  readonly bridge: readonly [number, number] | null = null;
+  readonly tunnel: readonly [number, number] | null = null;
+  private land: Terrain | null = null;
 
   constructor(def: TrackDef) {
     this.def = def;
@@ -74,7 +79,39 @@ export class Track {
       this.curvature[i] = (this.tz[a]! * this.tx[b]! - this.tx[a]! * this.tz[b]!) / (2 * this.step);
     }
     smooth(this.curvature, 2, 2);
+    if (def.free) {
+      const at = (p: number) => cum[p * 60]!;
+      this.bridge = [at(def.free.bridge[0]), at(def.free.bridge[1])];
+      this.tunnel = [at(def.free.tunnel[0]), at(def.free.tunnel[1])];
+    }
     this.solveRacingLine();
+  }
+
+  /** The shape of the country round the road. Worked out on first use: a server never needs it. */
+  get terrain() { return (this.land ??= new Terrain(this)); }
+
+  /** How far to the side a car can go at this point: the barrier, or the open country narrowing toward a bridge or tunnel. */
+  limitAt(s: number) {
+    const f = this.def.free;
+    if (!f) return this.barrier;
+    let limit = f.reach;
+    for (const [a, b] of [this.bridge!, this.tunnel!]) {
+      const away = Math.max(0, a - s, s - b);
+      limit = Math.min(limit, this.barrier + Math.max(0, away - 12) * 0.62);
+    }
+    return limit;
+  }
+
+  /** Height of the ground at a point already located on the track, and its slope toward x and z. */
+  ground(x: number, z: number, p: TrackPoint, out: { y: number; dx: number; dz: number }) {
+    out.y = p.y; out.dx = p.grade * p.tx; out.dz = p.grade * p.tz;
+    const off = Math.abs(p.lateral) - this.barrier;
+    if (!this.def.free || off <= 0) return out;
+    const k = clamp(off / 4, 0, 1), t = this.terrain, h = t.height(x, z);
+    out.dx = lerp(out.dx, (t.height(x + 1.2, z) - t.height(x - 1.2, z)) / 2.4, k);
+    out.dz = lerp(out.dz, (t.height(x, z + 1.2) - t.height(x, z - 1.2)) / 2.4, k);
+    out.y = lerp(p.y, h, k);
+    return out;
   }
 
   /** Nearest point on the circuit. Pass the previous index as `hint` for an O(1) local search. */

@@ -1,6 +1,9 @@
+import type { Card, Me } from '../career/career.ts';
 import type { LapEvent } from '../race/progress.ts';
+import type { Season } from '../track/tracks.ts';
+import type { Build } from '../vehicle/build.ts';
 
-export interface Profile { name: string; car: string; paint: string }
+export interface Profile { name: string; car: string; build: Build }
 
 export interface RoomConfig {
   track: string;
@@ -11,11 +14,20 @@ export interface RoomConfig {
   botSkill: number;
   /** Listed in the public room browser. */
   open: boolean;
+  /** On the open road: one hour of the day and one season, or `auto` to let them pass. */
+  time: RideTime;
+  season: Season | 'auto';
 }
+export const RIDE_TIMES = ['auto', 'morning', 'noon', 'sunset', 'moon'] as const;
+export type RideTime = (typeof RIDE_TIMES)[number];
+/** Length of a day on the open road. */
+export const DAY_MS = 8 * 60_000;
 
 export type Phase = 'lobby' | 'racing' | 'results';
 
 export interface Entrant extends Profile {
+  /** The account behind this driver. Only the server sets it. */
+  who?: Card;
   id: number;
   bot: boolean;
   ready: boolean;
@@ -70,6 +82,8 @@ export type ServerMessage =
   | { type: 'room'; room: RoomState }
   | { type: 'lap'; id: number; event: LapEvent; bestLapMs: number }
   | { type: 'results'; rows: ResultRow[] }
+  /** What the race just finished has earned you. */
+  | { type: 'reward'; xp: number; money: number; before: number; me: Me }
   /** The server refused a move; the car must return to this state. */
   | { type: 'correct'; x: number; z: number; yaw: number }
   | { type: 'left' }

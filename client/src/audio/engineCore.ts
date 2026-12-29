@@ -1,5 +1,52 @@
+import type { Firing } from './voices.ts';
+
 /** One recorded sweep: samples, plus the sample position where each engine cycle begins. */
 export interface Sweep { data: Float32Array; marks: Float32Array }
+
+/** Exhaust note worked out from the firing order: a pressure pulse per cylinder, ringing in one of two pipes. */
+export class Exhaust {
+  private static readonly SHAPE = Float32Array.from({ length: 1024 }, (_, i) => { const x = (i / 1024) * 9; return x * Math.exp(1 - x); });
+  private readonly lines: { d: Float32Array; at: number; low: number }[];
+  private readonly amp: Float32Array;
+  private last = 0;
+  private readonly prev = [0, 0];
+  private readonly slow = [0, 0];
+  constructor(private readonly f: Firing, rate: number, private readonly random: () => number) {
+    // An open pipe sounds at half a wave per trip, inverted at the end, so one trip is half a period.
+    this.lines = f.pipe.map((hz) => ({ d: new Float32Array(Math.max(4, Math.round(rate / hz / 2))), at: 0, low: 0 }));
+    this.amp = Float32Array.from(f.amp);
+  }
+  /** One sample at `phase` within the cycle. `rough` is 1 at idle, falling to 0 with revs. */
+  next(phase: number, load: number, rough: number) {
+    const f = this.f, S = Exhaust.SHAPE, k = 1024 / (9 * f.width * (1.25 - 0.45 * load));
+    if (phase < this.last) for (let i = 0; i < this.amp.length; i++) this.amp[i] = f.amp[i]! * (1 + (this.random() * 2 - 1) * (0.05 + f.lope * rough));
+    this.last = phase;
+    let a = 0, b = 0;
+    for (let i = 0; i < f.at.length; i++) {
+      let d = phase - f.at[i]!;
+      if (d < 0) d += 1;
+      const n = (d * k) | 0;
+      if (n >= 1024) continue;
+      const v = S[n]! * this.amp[i]!;
+      if (f.bank[i]) b += v; else a += v;
+    }
+    const hiss = (this.random() * 2 - 1) * f.breath * (0.25 + 0.75 * load);
+    let out = 0;
+    for (let p = 0; p < 2; p++) {
+      const x = p ? b : a, l = this.lines[p]!;
+      // Only the change in pressure is heard, and gas noise comes with it. The steady part is taken out first.
+      this.slow[p]! += (x - this.slow[p]!) * 0.002;
+      const push = (x - this.slow[p]!) * (1 + hiss) + hiss * x * 0.25, back = l.d[l.at]!;
+      l.low += (back - l.low) * 0.42;
+      const y = push - l.low * f.ring;
+      l.d[l.at] = y;
+      l.at = (l.at + 1) % l.d.length;
+      out += y * 0.55 + (y - this.prev[p]!) * 2.2;
+      this.prev[p] = y;
+    }
+    return out;
+  }
+}
 
 interface Layer { sweep: Sweep; hz: Float32Array; a: number; b: number }
 
@@ -15,8 +62,13 @@ export class EngineCore {
   private from = 0;
   private hop = 0;
   private load = 0;
+  private readonly exhaust: Exhaust | null;
+  private gain = 1;
+  private loud = 0;
+  private real = 0;
 
-  constructor(on: Sweep, off: Sweep, private readonly rate: number, private readonly random: () => number = Math.random) {
+  constructor(on: Sweep, off: Sweep, private readonly rate: number, private readonly random: () => number = Math.random, firing: Firing | null = null, private readonly model = 0) {
+    this.exhaust = firing && model > 0 ? new Exhaust(firing, rate, random) : null;
     this.on = EngineCore.layer(on);
     this.off = EngineCore.layer(off);
   }
@@ -57,6 +109,13 @@ export class EngineCore {
       let v = 0;
       if (this.load > 0.003) v += Math.sqrt(this.load) * (this.read(this.on, this.on.a, c) * (1 - u) + this.read(this.on, this.on.b, c) * u);
       if (this.load < 0.997) v += Math.sqrt(1 - this.load) * (this.read(this.off, this.off.a, c) * (1 - u) + this.read(this.off, this.off.b, c) * u);
+      if (this.exhaust) {
+        const rough = Math.max(0, Math.min(1, (22 - hz) / 14)), m = this.model + (0.85 - this.model) * rough, x = this.exhaust.next(this.phase % 1, this.load, rough);
+        // Keep the model as loud as the recording it sits with.
+        this.loud += (x * x - this.loud) * 0.0002; this.real += (v * v - this.real) * 0.0002;
+        if ((s & 31) === 0) this.gain += (Math.min(6, Math.sqrt((this.real + 1e-5) / (this.loud + 1e-5))) - this.gain) * 0.02;
+        v = v * Math.sqrt(1 - m) + x * this.gain * Math.sqrt(m);
+      }
       out[s] = v;
       this.phase += step;
     }

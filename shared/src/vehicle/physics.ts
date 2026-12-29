@@ -1,5 +1,5 @@
 import { GRAVITY } from '../constants.ts';
-import { clamp, damp, wrapAngle } from '../math.ts';
+import { clamp, damp, lerp, wrapAngle } from '../math.ts';
 import type { Track, TrackPoint } from '../track/track.ts';
 import type { CarSpec } from './cars.ts';
 
@@ -10,6 +10,10 @@ export interface CarInput {
   brake: number;
   handbrake: boolean;
   boost: boolean;
+  /** Driving help, 0 or absent for none. Only a player's own car uses it. */
+  assist?: number;
+  /** Safe speed at every track sample. When given, the car eases itself down for corners. */
+  pace?: Float32Array | null;
 }
 export const NO_INPUT: Readonly<CarInput> = { steer: 0, throttle: 0, brake: 0, handbrake: false, boost: false };
 
@@ -20,6 +24,8 @@ export interface CarState {
   vf: number; vl: number;
   yawRate: number;
   steer: number;
+  /** The steering wheel as the assists see it: the key or stick, smoothed. */
+  wheel: number;
   gear: number; // -1 reverse, 0.. forward
   rpm: number;
   shift: number; // seconds of torque cut remaining
@@ -39,7 +45,7 @@ export interface CarState {
 
 export function createCarState(x = 0, y = 0, z = 0, yaw = 0): CarState {
   return {
-    x, y, z, yaw, vf: 0, vl: 0, yawRate: 0, steer: 0, gear: 0, rpm: 0, shift: 0, boost: 0.5, boosting: false,
+    x, y, z, yaw, vf: 0, vl: 0, yawRate: 0, steer: 0, wheel: 0, gear: 0, rpm: 0, shift: 0, boost: 0.5, boosting: false,
     braking: false, af: 0, al: 0, slipF: 0, slipR: 0, wheelSpin: 0, hint: -1, offRoad: false, hit: 0,
   };
 }
@@ -47,6 +53,8 @@ export function createCarState(x = 0, y = 0, z = 0, yaw = 0): CarState {
 // Magic-formula shape shared by both axles: rises to a peak near 7 degrees of slip, then falls away.
 const B = 11, C = 1.45;
 const tyre = (slip: number) => Math.sin(C * Math.atan(B * slip));
+/** Slip angle that gives a share of peak grip. */
+const slipFor = (share: number) => Math.tan(Math.asin(clamp(share, -0.97, 0.97)) / C) / B;
 export const PEAK_SLIP = Math.tan(Math.PI / 2 / C) / B;
 
 const BOOST_POWER = 0.42;
@@ -55,6 +63,7 @@ export const CAR_HALF_LENGTH = 2.25;
 export const CAR_RADIUS = 1.0;
 
 const tp: TrackPoint = { index: 0, s: 0, lateral: 0, y: 0, tx: 0, tz: 1, grade: 0, curvature: 0 };
+const land = { y: 0, dx: 0, dz: 0 };
 
 /**
  * One fixed step of a dynamic bicycle model: load transfer, saturating tyres
@@ -69,7 +78,8 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
 
   const L = spec.cgToFront + spec.cgToRear;
   const speed = Math.hypot(c.vf, c.vl);
-  const mu = spec.grip * (c.offRoad ? 0.62 : 1);
+  const open = !!track.def.free, wild = open && Math.abs(tp.lateral) > track.halfWidth + 3;
+  const mu = spec.grip * (c.offRoad ? (open ? 0.78 : 0.62) : 1);
   const dirDot = Math.sin(c.yaw) * tp.tx + Math.cos(c.yaw) * tp.tz;
 
   // --- Steering: rate limited, and capped near the angle the front tyres can use at this speed.
@@ -79,10 +89,33 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   // Leaning into a slide: the wheels follow the direction of travel, as real caster does.
   const caster = clamp(beta * 0.75, -0.42, 0.42);
   const target = clamp(input.steer * limit + (Math.abs(beta) > 0.06 ? caster : 0), -spec.maxSteer, spec.maxSteer);
-  c.steer = damp(c.steer, target, 11, dt);
+  const help = clamp(input.assist ?? 0, 0, 1);
+  let wantYaw = 0;
+  if (help > 0) {
+    // A key is all or nothing, so turn it into a quick hand on a wheel, a little calmer at speed.
+    // Nothing here knows where the road goes: with no key held the car runs straight, and only the player turns it.
+    const back = input.steer * c.wheel < 0 || Math.abs(input.steer) < Math.abs(c.wheel);
+    const rate = (3 + spec.feel.turn * 0.9) * (back ? 2.2 : 1) * (1 - 0.3 * clamp(speed / 70, 0, 1));
+    c.wheel += clamp(input.steer - c.wheel, -rate * dt, rate * dt);
+    const v = Math.max(c.vf, 1);
+    // The tightest turn the tyres can really hold here, downforce included.
+    const most = Math.min((v * Math.tan(spec.maxSteer)) / L, (mu * (GRAVITY + (spec.downforce * v * v) / spec.mass) * 0.93) / v);
+    wantYaw = c.wheel * most * (1 - 0.18 * clamp(v / 60, 0, 1));
+  }
+  if (help > 0 && c.vf > 3) {
+    // Point the front tyres at the slip angle that produces that turn. Because it is measured from
+    // where the car is really going, a slide is countersteered without the player asking.
+    const share = (c.vf * wantYaw) / (mu * (GRAVITY + (spec.downforce * c.vf * c.vf) / spec.mass));
+    const point = Math.atan2(c.vl + spec.cgToFront * c.yawRate, c.vf) + slipFor(share) + (wantYaw - c.yawRate) * 0.09;
+    c.steer = damp(c.steer, clamp(lerp(target, point, help), -spec.maxSteer, spec.maxSteer), 16, dt);
+  } else c.steer = damp(c.steer, target, 11, dt);
 
   // --- Pedals. Holding the brake at a standstill selects reverse.
   let throttle = clamp(input.throttle, 0, 1), brake = clamp(input.brake, 0, 1);
+  if (help > 0 && input.pace && !wild && c.vf > 8 && dirDot > 0.5) {
+    const over = c.vf - input.pace[(tp.index + Math.round((c.vf * 0.12) / track.step)) % track.count]!;
+    if (over > 0) { throttle *= clamp(1 - over * 0.7, 0, 1); brake = Math.max(brake, clamp((over - 0.6) * 0.3, 0, 0.9)); }
+  }
   if (c.gear === -1) {
     if (throttle > 0.05 && c.vf > -1.5) c.gear = 0;
     else [throttle, brake] = [brake, throttle];
@@ -133,11 +166,18 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   const brakeSign = still ? c.vf / 0.3 : rolling;
   const maxF = mu * Fzf, maxR = mu * Fzr;
   // ABS and traction control stop short of the limit so there is always some steering left.
-  const xF = clamp(drive * split - brakeForce * 0.62 * brakeSign, -maxF * 0.9, maxF * 0.88);
+  let xF = clamp(drive * split - brakeForce * 0.62 * brakeSign, -maxF * 0.9, maxF * 0.88);
   const tc = spec.drivetrain === 'RWD' ? 0.9 : 0.86;
   let xR = clamp(drive * (1 - split) - brakeForce * 0.38 * brakeSign, -maxR * 0.86, maxR * tc);
+  // With help, front tyres that are busy turning are not also asked to pull.
+  if (help > 0 && xF > 0 && c.vf > 3) {
+    const turning = clamp((c.vf * Math.abs(wantYaw) * spec.mass) / (mu * (weight + aero)), 0, 1);
+    xF = Math.min(xF, maxF * lerp(0.88, 0.9 * Math.sqrt(1 - turning * turning) + 0.05, help));
+  }
   const latF = Math.sqrt(Math.max(0, 1 - (xF / maxF) ** 2));
   let latR = Math.sqrt(Math.max(0, 1 - (xR / maxR) ** 2));
+  // With help, power that would only spin the wheels is held back while the car is sideways.
+  if (help > 0 && xR > 0) xR *= 1 - 0.6 * help * clamp((Math.abs(beta) - spec.feel.slide * 0.6) / 0.25, 0, 1);
   if (input.handbrake) {
     xR = -maxR * 0.55 * brakeSign;
     latR = 0.42;
@@ -156,8 +196,9 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
 
   // --- Integrate in the car frame.
   const cs = Math.cos(c.steer), sn = Math.sin(c.steer);
-  const drag = spec.drag * c.vf * Math.abs(c.vf) + spec.mass * (c.offRoad ? 0.9 : 0.12) * clamp(c.vf, -1, 1);
-  const slope = -GRAVITY * tp.grade * dirDot * spec.mass;
+  const drag = spec.drag * c.vf * Math.abs(c.vf) + spec.mass * (c.offRoad ? (open ? 0.5 : 0.9) : 0.12) * clamp(c.vf, -1, 1);
+  track.ground(c.x, c.z, tp, land);
+  const slope = -GRAVITY * (land.dx * Math.sin(c.yaw) + land.dz * Math.cos(c.yaw)) * spec.mass;
   const Ff = xF * cs - yF * sn + xR - drag + (still && brake > 0.1 ? 0 : slope);
   const Fl = xF * sn + yF * cs + yR;
   const inertia = spec.mass * spec.cgToFront * spec.cgToRear * 1.12;
@@ -169,6 +210,21 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   c.vf += (Ff / spec.mass + c.vl * c.yawRate) * dt;
   c.vl += (Fl / spec.mass - oldF * c.yawRate) * dt;
   c.yawRate += (torque / inertia) * dt;
+  if (help > 0 && c.vf > 3) {
+    const grip = clamp((c.vf - 3) / 6, 0, 1) * help, loose = input.handbrake ? 0.25 : 1;
+    c.yawRate += (wantYaw - c.yawRate) * (1 - Math.exp(-(spec.feel.settle * 1.5 + 2) * loose * grip * dt));
+    // Small sideways creep is turned into going where the nose points, so letting go of the key
+    // leaves the car straight instead of wagging back. Real slides are left alone.
+    if (!input.handbrake) {
+      const b = Math.atan2(c.vl, c.vf), turn = b * (1 - Math.exp(-9 * grip * clamp(1.6 - Math.abs(b) / 0.1, 0, 1) * dt)), v = Math.hypot(c.vf, c.vl);
+      c.vf = v * Math.cos(b - turn); c.vl = v * Math.sin(b - turn);
+      // And the body is not swung past straight by the tyres catching up.
+      if (Math.abs(c.wheel) < 0.05 && Math.abs(b) < 0.12) c.yawRate *= Math.exp(-14 * grip * dt);
+    }
+    // Past the angle this car likes to slide at, swing the body back toward its path.
+    const most = spec.feel.slide + (input.handbrake ? 0.45 : 0), past = Math.abs(beta) - most;
+    if (past > 0) c.yawRate += Math.sign(beta) * Math.min(past, 0.6) * 26 * grip * dt;
+  }
   // Gentle stability control, released by the handbrake so slides can be started on purpose.
   c.yawRate *= Math.exp(-(input.handbrake ? 0.4 : 1.5) * dt);
 
@@ -186,10 +242,11 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   c.z += (c.vf * k - c.vl * s) * dt;
   c.wheelSpin = (c.wheelSpin + (c.vf / spec.body.wheelRadius) * dt) % (Math.PI * 2);
 
-  collideBarrier(c, track);
+  if (track.def.free) turnBack(c, track, dt);
+  collideBarrier(c, track, help);
   track.locate(c.x, c.z, c.hint, tp);
   c.hint = tp.index;
-  c.y = tp.y;
+  c.y = track.ground(c.x, c.z, tp, land).y;
 }
 
 /** Apply a world-space velocity change to the car-frame velocity. */
@@ -203,13 +260,29 @@ export const worldVelocity = (c: Pick<CarState, 'yaw' | 'vf' | 'vl'>) => {
   return { x: c.vf * s + c.vl * k, z: c.vf * k - c.vl * s };
 };
 
-function collideBarrier(c: CarState, track: Track) {
+/** Open country has an end, but no wall is felt there: the car is slowed on its way out and eased round toward the road. */
+function turnBack(c: CarState, track: Track, dt: number) {
+  track.locate(c.x, c.z, c.hint, tp);
+  const limit = track.limitAt(tp.s);
+  if (limit < track.barrier + 20) return;
+  const k = clamp((Math.abs(tp.lateral) - (limit - 38)) / 30, 0, 1);
+  if (k <= 0) return;
+  const side = Math.sign(tp.lateral), nx = side * tp.tz, nz = -side * tp.tx, v = worldVelocity(c), out = v.x * nx + v.z * nz;
+  if (out <= 0) return;
+  const cut = out * (1 - Math.exp(-5 * k * k * dt));
+  addWorldVelocity(c, -nx * cut, -nz * cut);
+  // Turn along the road, whichever way the car was already heading, and a little inward.
+  const way = Math.sin(c.yaw) * tp.tx + Math.cos(c.yaw) * tp.tz < 0 ? -1 : 1;
+  c.yaw = wrapAngle(c.yaw + wrapAngle(Math.atan2(way * tp.tx - nx * 0.25, way * tp.tz - nz * 0.25) - c.yaw) * (1 - Math.exp(-2.6 * k * dt)));
+}
+
+function collideBarrier(c: CarState, track: Track, help: number) {
   // Test nose and tail, so a car sliding sideways hits with its end and is turned by the wall.
   for (const end of [1, -1]) {
     const ox = Math.sin(c.yaw) * CAR_HALF_LENGTH * 0.62 * end;
     const oz = Math.cos(c.yaw) * CAR_HALF_LENGTH * 0.62 * end;
     track.locate(c.x + ox, c.z + oz, c.hint, tp);
-    const over = Math.abs(tp.lateral) + CAR_RADIUS - track.barrier;
+    const over = Math.abs(tp.lateral) + CAR_RADIUS - track.limitAt(tp.s);
     if (over <= 0) continue;
     // Lateral is positive to the left; the wall normal points back to the road.
     const side = Math.sign(tp.lateral);
@@ -219,10 +292,13 @@ function collideBarrier(c: CarState, track: Track) {
     const v = worldVelocity(c);
     const vn = v.x * nx + v.z * nz;
     if (vn < 0) {
-      addWorldVelocity(c, nx * -vn * 1.25, nz * -vn * 1.25);
-      const scrub = Math.min(0.25, -vn * 0.014);
+      const bounce = 1.25 - 0.17 * help;
+      addWorldVelocity(c, nx * -vn * bounce, nz * -vn * bounce);
+      const scrub = Math.min(0.25, -vn * 0.014) * (1 - 0.45 * help);
       c.vf *= 1 - scrub;
-      c.yawRate += (oz * nx - ox * nz) * -vn * 0.12;
+      c.yawRate += (oz * nx - ox * nz) * -vn * 0.12 * (1 - 0.6 * help);
+      // With help the car slides along the wall and is turned back down the road.
+      if (help > 0 && c.vf > 2) c.yaw = wrapAngle(c.yaw + clamp(wrapAngle(Math.atan2(tp.tx, tp.tz) - c.yaw), -0.5, 0.5) * 0.35 * help);
       c.yawRate = clamp(c.yawRate, -3, 3);
       c.hit = Math.max(c.hit, -vn);
     }

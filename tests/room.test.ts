@@ -3,6 +3,7 @@ import type { NetCar, ServerMessage, Snapshot } from '../shared/src/net/protocol
 import { Progress } from '../shared/src/race/progress.ts';
 import { cleanProfile, Room } from '../shared/src/race/room.ts';
 import { loadTrack, START_S } from '../shared/src/track/track.ts';
+import { stockBuild } from '../shared/src/vehicle/build.ts';
 import { CARS } from '../shared/src/vehicle/cars.ts';
 
 let clock = 0;
@@ -10,7 +11,7 @@ const client = () => {
   const c = { log: [] as ServerMessage[], snaps: [] as Snapshot[], control(m: ServerMessage) { c.log.push(m); }, snapshot(s: Snapshot) { c.snaps.push(s); } };
   return c;
 };
-const profile = (name: string, car = CARS[0]!.id) => ({ name, car, paint: '#112233' });
+const profile = (name: string, car = CARS[0]!.id) => ({ name, car, build: { ...stockBuild(car), paint: '#112233' } });
 const last = <T extends ServerMessage['type']>(c: ReturnType<typeof client>, type: T) => c.log.filter((m) => m.type === type).at(-1) as Extract<ServerMessage, { type: T }> | undefined;
 let room: Room;
 beforeEach(() => { clock = 1000; room = new Room('TEST', () => clock, 42); });
@@ -23,11 +24,11 @@ describe('garage', () => {
       expect(r.state().entrants.find((e) => e.id === id)!.car).toBe(c.id);
     }
   });
-  it('has no concept of price or unlocking', () => {
+  it('charges for no car that can be driven', () => {
     for (const c of CARS) for (const key of Object.keys(c)) expect(key).not.toMatch(/price|cost|unlock|level|tier|currency|premium/i);
   });
   it('falls back safely on unknown cars and hostile names', () => {
-    expect(cleanProfile({ name: '<b>\u0000x</b>', car: 'nope', paint: 'red;' })).toEqual({ name: 'bx/b', car: CARS[0]!.id, paint: expect.stringMatching(/^#/) });
+    expect(cleanProfile({ name: '<b>\u0000x</b>', car: 'nope', build: { paint: 'red;' } })).toEqual({ name: 'bx/b', car: CARS[0]!.id, build: stockBuild(CARS[0]!.id) });
     expect(cleanProfile(null).name).toBe('Driver');
   });
 });

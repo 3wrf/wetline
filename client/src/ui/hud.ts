@@ -18,6 +18,8 @@ export class Hud {
   private readonly note = h('div', { className: 'note', aria: { live: 'polite' } });
   private readonly lights = h('div', { className: 'lights' }, ...Array.from({ length: 5 }, () => h('i')));
   private readonly goSign = h('div', { className: 'gosign' }, 'Go');
+  private readonly song = h('div', { className: 'song', aria: { live: 'polite' } }, h('b'), h('span'));
+  private songUntil = 0;
   private readonly ping = h('span', { className: 'ping' });
   private readonly names = h('div', { className: 'names' });
   private readonly tags = new Map<number, HTMLElement>();
@@ -34,7 +36,7 @@ export class Hud {
       h('div', { className: 'dash' }, this.revs,
         h('div', { className: 'read' }, this.gear, h('span', null, 'Gear'), this.speed, h('span', null, 'km/h')),
         h('div', { className: 'boost' }, h('span', null, 'Boost'), h('div', { className: 'bar' }, this.boost))),
-      this.ping,
+      this.ping, this.song,
     );
   }
 
@@ -51,7 +53,17 @@ export class Hud {
     this.mapBox.replaceChildren(this.map.el);
   }
 
+  /** Say what the radio has just started. */
+  nowPlaying(title: string, by: string) {
+    put(this.song.children[0]!, title);
+    put(this.song.children[1]!, by);
+    this.song.classList.add('show');
+    this.songUntil = performance.now() + 5500;
+  }
+
   update(s: HudState) {
+    this.root.classList.toggle('free', s.free);
+    if (this.songUntil && performance.now() > this.songUntil) { this.songUntil = 0; this.song.classList.remove('show'); }
     put(this.pos, s.position ? String(s.position) : '–');
     put(this.of, `/ ${s.total}`);
     // A place won or lost gets a beat of its own.
@@ -72,7 +84,7 @@ export class Hud {
     this.goSign.classList.toggle('show', s.go);
     put(this.ping, s.rtt ? `${Math.round(s.rtt)} ms` : '');
     this.map?.update(s.cars);
-    this.standings(s);
+    if (!s.free) this.standings(s);
     if (s.wrongWay) this.say('Wrong way', 'bad', 300);
     if (this.noteUntil && performance.now() > this.noteUntil) { this.noteUntil = 0; this.note.classList.remove('show'); }
   }

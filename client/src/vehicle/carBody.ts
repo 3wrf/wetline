@@ -2,38 +2,37 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { lerp } from '@shared/math.ts';
 import type { CarSpec } from '@shared/vehicle/cars.ts';
-import { STYLES, type CarStyle } from './carStyle.ts';
+import { STYLES } from './carStyle.ts';
 import { along, CarSurface, circle, collar, fill, type Hit, type Opening, type P2, type P3, panel, project, rounded, Shell } from './carSurface.ts';
-import { wheelGeometry } from './carWheel.ts';
-import { DECAL } from './decals.ts';
+import { type Fit, surfaceFit } from './fit.ts';
+import { meridian } from './meridian.ts';
 
+/** The body as it leaves the factory: no added parts, stickers, wheels or cabin. Those are in carKit, carWheel and cabin. */
 export interface CarGeometry {
+  /** Vertex colours mark the panel: white body, green roof, blue mirrors, red bonnet, yellow lower panels. */
   paint: THREE.BufferGeometry; glass: THREE.BufferGeometry;
-  /** Satin black plastic, carbon, rubber and everything in the cabin. */
+  /** Satin black plastic and rubber. */
   trim: THREE.BufferGeometry;
   metal: THREE.BufferGeometry;
   grille: THREE.BufferGeometry;
   /** Clear lamp covers, and red ones. */
   lens: THREE.BufferGeometry; redLens: THREE.BufferGeometry;
   head: THREE.BufferGeometry; tail: THREE.BufferGeometry;
-  liner: THREE.BufferGeometry; decal: THREE.BufferGeometry;
-  tyre: THREE.BufferGeometry; rim: THREE.BufferGeometry; caliper: THREE.BufferGeometry;
-  /** x, y, z of each wheel hub: front left, front right, rear left, rear right. */
-  hubs: THREE.Vector3[];
-  headPos: THREE.Vector3[]; exhausts: THREE.Vector3[];
+  liner: THREE.BufferGeometry;
+  headPos: THREE.Vector3[];
   /** Panel gaps as segments: flank in (z, y), upper surfaces in (x, z). */
   sideSeams: THREE.Vector4[]; topSeams: THREE.Vector4[];
-  sill: number; floor: number; style: CarStyle;
+  sill: number; floor: number;
 }
 export const SIDE_SEAMS = 10, TOP_SEAMS = 7;
 
 const cache = new Map<string, CarGeometry>();
 const HALF = Math.PI / 2;
-const box = (w: number, h: number, d: number, r = 0.01) => new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w * 0.45, h * 0.45, d * 0.45));
+export const box = (w: number, h: number, d: number, r = 0.01) => new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w * 0.45, h * 0.45, d * 0.45));
 const steps = (n: number, f: (t: number) => number = (t) => t) => Array.from({ length: n + 1 }, (_, i) => f(i / n));
-const tube = (pts: P3[], r: number, n = 20) => new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(...p)), false, 'catmullrom', 0.2), n, r, 8);
+export const tube = (pts: P3[], r: number, n = 20) => new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(...p)), false, 'catmullrom', 0.2), n, r, 8);
 /** A straight round bar between two points. */
-const rod = (a: P3, b: P3, r: number, n = 8) => { const u = new THREE.Vector3(...a), v = new THREE.Vector3(...b), d = v.clone().sub(u); return new THREE.CylinderGeometry(r, r, d.length(), n).applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize())).translate(...u.add(v).multiplyScalar(0.5).toArray()); };
+export const rod = (a: P3, b: P3, r: number, n = 8) => { const u = new THREE.Vector3(...a), v = new THREE.Vector3(...b), d = v.clone().sub(u); return new THREE.CylinderGeometry(r, r, d.length(), n).applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize())).translate(...u.add(v).multiplyScalar(0.5).toArray()); };
 
 /** 0 close up, 1 nearby, 2 distant, mirrored and shadow-casting. */
 export type Level = 0 | 1 | 2;
@@ -42,9 +41,26 @@ const keyOf = (id: string, level: Level) => `${id}-${level}`;
 export function carGeometry(spec: CarSpec, level: Level = 0): CarGeometry {
   const key = keyOf(spec.id, level), hit = cache.get(key);
   if (hit) return hit;
-  const g = build(spec, level);
+  const g = spec.id === MODEL ? modelGeometry(level) : build(spec, level);
   cache.set(key, g);
   return g;
+}
+
+const MODEL = 'meridian-c';
+const fits = new Map<string, Fit>();
+export function carFit(spec: CarSpec): Fit {
+  let f = fits.get(spec.id);
+  if (!f) fits.set(spec.id, (f = spec.id === MODEL ? meridian()!.fit : surfaceFit(new CarSurface(spec, STYLES[spec.id]!))));
+  return f;
+}
+/** The detail model brings real panel gaps, so it needs none drawn on. */
+function modelGeometry(level: Level): CarGeometry {
+  const m = meridian()!.levels[level]!, none = new THREE.BufferGeometry(), far = new THREE.Vector4(90, 90, 91, 91);
+  none.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+  return {
+    paint: m.paint!, glass: m.glass!, trim: m.trim!, metal: m.metal!, head: m.head!, tail: m.tail!, grille: none, lens: none, redLens: none, liner: none,
+    headPos: [new THREE.Vector3(0.66, 0.65, 2.15), new THREE.Vector3(-0.66, 0.65, 2.15)], sideSeams: Array.from({ length: SIDE_SEAMS }, () => far), topSeams: Array.from({ length: TOP_SEAMS }, () => far), sill: -9, floor: 0.1,
+  };
 }
 
 export type Packed = Record<string, { array: Float32Array | Uint32Array; size: number }>;
@@ -64,7 +80,7 @@ export function prebuildCars(first: string) {
   worker.onmessage = (e: MessageEvent<{ id: string; level: Level; data: ReturnType<typeof pack> }>) => {
     const { id, level, data } = e.data, key = keyOf(id, level);
     if (!cache.has(key)) {
-      const out: Record<string, unknown> = { sill: data.sill, floor: data.floor, style: STYLES[id] };
+      const out: Record<string, unknown> = { sill: data.sill, floor: data.floor };
       for (const [k, attrs] of Object.entries(data.geometry)) { const g = new THREE.BufferGeometry(); for (const [n, a] of Object.entries(attrs as Packed)) { const at = new THREE.BufferAttribute(a.array, a.size); if (n === 'index') g.setIndex(at); else g.setAttribute(n, at); } out[k] = g; }
       for (const [k, list] of Object.entries(data.points)) out[k] = list.map((p) => (p.length === 4 ? new THREE.Vector4(...p) : new THREE.Vector3(...p)));
       cache.set(key, out as unknown as CarGeometry);
@@ -77,9 +93,7 @@ export function prebuildCars(first: string) {
 function build(spec: CarSpec, level: Level): CarGeometry {
   const fine = level === 0, by = <T,>(a: T, b: T, c: T) => (level === 0 ? a : level === 1 ? b : c);
   const st = STYLES[spec.id]!, b = spec.body, S = new CarSurface(spec, st), { W, zF, zR, zN, zT, zC, zE, zRf, zRr, arch } = S, r = b.wheelRadius, bot = b.clearance;
-  const paint = new Shell(), glass = new Shell(), trim = new Shell(), metal = new Shell(), grille = new Shell(), lens = new Shell(), red = new Shell(), head = new Shell(), tail = new Shell(), liner = new Shell(), decal = new Shell();
-
-  const exhausts: THREE.Vector3[] = [];
+  const paint = new Shell(), glass = new Shell(), trim = new Shell(), metal = new Shell(), grille = new Shell(), lens = new Shell(), red = new Shell(), head = new Shell(), tail = new Shell(), liner = new Shell();
 
   // --- Openings, scaled from the style's fractions
   const [f0, f1] = S.endRange(true), [r0, r1] = S.endRange(false);
@@ -166,17 +180,22 @@ function build(spec: CarSpec, level: Level): CarGeometry {
       const a = S.side(p[0], p[1]), c = S.side(q[0], q[1]), n: P3 = [0, (r - p[1]) / arch, (zw - p[0]) / arch], n2: P3 = [0, (r - q[1]) / arch, (zw - q[0]) / arch];
       const A: Hit = { p: along(a, 0.002), n }, B: Hit = { p: along(c, 0.002), n: n2 }, C: Hit = { p: [a.p[0] - 0.055, p[1], p[0]], n }, D: Hit = { p: [c.p[0] - 0.055, q[1], q[0]], n: n2 };
       paint.tri(A, B, C); paint.tri(B, D, C);
-      const E: Hit = { p: [inner, p[1], p[0]], n }, F: Hit = { p: [inner, q[1], q[0]], n: n2 };
-      liner.tri(C, D, E); liner.tri(D, F, E);
+      // Where the bonnet dips below the top of the wheel, the liner ducks under it.
+      const under = (x: number, y: number, z: number): P3 => [x, Math.min(y, S.topHit(x, z).p[1] - 0.02), z], hub: Hit = { p: [inner, r, zw], n: [1, 0, 0] };
+      let E = C, F = D;
+      for (let k = 1; k <= 5; k++) {
+        const G: Hit = { p: under(lerp(C.p[0], inner, k / 5), p[1], p[0]), n }, H: Hit = { p: under(lerp(D.p[0], inner, k / 5), q[1], q[0]), n: n2 };
+        liner.tri(E, F, G); liner.tri(F, H, G); E = G; F = H;
+      }
+      liner.tri(E, F, hub);
     }
-    liner.add(new THREE.CircleGeometry(arch, 28).rotateY(HALF).translate(inner, r, zw));
   });
 
   // --- Greenhouse
   const mid = (zC + zE) / 2, outward = (p: P3): P3 => [p[0], (p[1] - (b.roof - 0.42)) * 1.2, (p[2] - mid) * 0.4], long = by(26, 10, 5);
   const skin = (out: Shell, z0: number, z1: number, t0: number, t1: number, n = long, m = by(12, 5, 3), lift = 0) => out.skin(n, m, (u, v) => { const p = S.cabin(lerp(z0, z1, u), lerp(t0, t1, v)); if (!lift) return p; const o = outward(p), l = Math.hypot(...o); return [Math.max(0, p[0] + (o[0] / l) * lift), p[1] + (o[1] / l) * lift, p[2] + (o[2] / l) * lift]; }, outward);
   const hatch = b.cabin[3] > 0.96, quarter = lerp(zE, zRr, hatch ? 0.95 : 0.6), sideFront = zC - 0.1;
-  skin(paint, zRr, zRf, 0, 1.08);
+  paint.color('#00ff00'); skin(paint, zRr, zRf, 0, 1.08); paint.color('#ffffff');
   skin(paint, zRf, zC, 0.9, 1.1); skin(paint, zE, zRr, 0.86, 1.08);
   skin(paint, zE, quarter, 1.08, 2, 12);
   skin(paint, quarter, zC, 1.95, 2.02, long, 2);
@@ -190,31 +209,22 @@ function build(spec: CarSpec, level: Level): CarGeometry {
   const pillar = lerp(zRr, zRf, hatch ? 0.52 : 0.1);
   if (pillar > quarter + 0.12) skin(trim, pillar - 0.035, pillar + 0.035, 1.08, 1.95, 2, 8, 0.002);
   // Dark headlining, seen from outside through the glass.
-  trim.color('#0b0c0e').skin(10, 8, (u, v) => { const p = S.cabin(lerp(zRr + 0.02, zRf - 0.02, u), v); return [p[0] * 0.97, p[1] - 0.022, p[2]]; }, () => [0, -1, 0]);
+  trim.color('#2b2c2f').skin(10, 8, (u, v) => { const p = S.cabin(lerp(zRr + 0.02, zRf - 0.02, u), v); return [p[0] * 0.97, p[1] - 0.022, p[2]]; }, () => [0, -1, 0]);
 
-  // --- Aero and lower trim
-  const plate = (s0: number, s1: number, out: number, inn: number, y: number, th: number, color = '#0c0d0f') => {
-    const at = (u: number, d: number, dy: number): P3 => { const s = lerp(s0, s1, u), h = S.beltHit(s, 0.02), l = Math.hypot(h.n[0], h.n[2]) || 1; return [Math.max(0, h.p[0] + (h.n[0] / l) * d), y + dy, h.p[2] + (h.n[2] / l) * d]; }, n = fine ? 24 : 10;
-    trim.color(color).skin(n, 1, (u, v) => at(u, lerp(-inn, out, v), th), () => [0, 1, 0]); trim.skin(n, 1, (u, v) => at(u, lerp(-inn, out, v), 0), () => [0, -1, 0]);
-    trim.skin(n, 1, (u, v) => at(u, out, v * th), (p) => [p[0], 0, p[2] - mid]);
-  };
-  const sAt = (z: number) => { let lo = 0.05, hi = 0.95; for (let i = 0; i < 20; i++) { const m = (lo + hi) / 2; if (S.belt(m, 0)[2] > z) lo = m; else hi = m; } return lo; };
-  plate(0, sAt(zF + arch + 0.03), 0.045, 0.22, f0 - 0.012, 0.02);
-  plate(sAt(zF - arch - 0.01), sAt(zR + arch + 0.01), 0.035, 0.16, bot - 0.012, 0.03);
-  // Floor and diffuser.
+  // --- Floor, closed off behind the rear axle
   trim.color('#08090a').skin(1, 1, (u, v) => [u * (W - 0.2), bot + 0.015, lerp(zN - 0.3, zT + 0.62, v)], () => [0, -1, 0]);
   trim.color('#0e1012').skin(1, 6, (u, v) => [u * W * 0.74, lerp(bot + 0.015, r0 + 0.015, v ** 1.4), lerp(zT + 0.62, zT + 0.07, v)], () => [0, -1, 0]);
-  for (const x of [0.12, 0.36, 0.6]) trim.color('#141618').skin(8, 1, (u, v) => { const z = lerp(zT + 0.6, zT + 0.05, u), y = lerp(bot + 0.015, r0 + 0.015, u ** 1.4); return [x * W, lerp(y, bot + 0.02 + 0.05 * u, v), z]; }, () => [1, 0, 0]);
   tail.skin(2, 1, (u, v) => [u * 0.055, r0 + 0.02 + v * 0.03, S.end(false, 0, r0 + 0.035).p[2] - 0.012], () => [0, 0, -1]);
-  if (spec.id === 'sable-rs' || spec.id === 'ironwood-x' || spec.id === 'halcyon-s') for (const y of [0.2, 0.42]) trim.color('#0c0d0f').skin(6, 2, (u, v) => { const h = S.side(zF + arch + 0.05 + (1 - u) * 0.24, lerp(f0, f1, y + u * 0.09)); return along(h, v * (0.02 + 0.055 * u)); }, () => [0, 1, 0]);
 
   // --- Fittings
-  const cowlY = S.topY(S.baseX, zC), mz = zC - 0.3, mx = S.cabin(mz, 2)[0] + 0.15, my = S.topY(S.baseX, mz) + 0.115;
+  const mz = zC - 0.3, mx = S.cabin(mz, 2)[0] + 0.15, my = S.topY(S.baseX, mz) + 0.115;
   {
     const shell = new THREE.SphereGeometry(1, fine ? 22 : 10, fine ? 14 : 7), p = shell.getAttribute('position');
     for (let i = 0; i < p.count; i++) { const z = p.getZ(i), k = Math.sign(p.getX(i)) * Math.abs(p.getX(i)) ** 0.75; p.setXYZ(i, k * 0.115, Math.sign(p.getY(i)) * Math.abs(p.getY(i)) ** 0.8 * 0.062, z < 0 ? z * 0.012 - 0.012 : z * 0.085); }
     shell.computeVertexNormals();
-    paint.add(shell.translate(mx, my, mz));
+    paint.color('#0000ff').add(shell.translate(mx, my, mz)); paint.color('#ffffff');
+    // Repeater lamp in the mirror's leading edge.
+    if (fine) trim.color('#7a3a06').add(box(0.05, 0.007, 0.01, 0.003).rotateY(0.55).translate(mx + 0.085, my + 0.005, mz + 0.052));
     metal.color('#9aa4ac').add(box(0.18, 0.088, 0.004, 0.002).translate(mx, my, mz - 0.025));
     trim.color(SATIN).add(rod([S.cabin(mz, 2)[0] - 0.02, my - 0.075, mz + 0.03], [mx - 0.03, my - 0.03, mz + 0.03], 0.014));
   }
@@ -223,7 +233,9 @@ function build(spec: CarSpec, level: Level): CarGeometry {
     const h = S.side(doorR + 0.17, handleY);
     trim.color(BLACK).add(box(0.012, 0.045, 0.19, 0.005).translate(h.p[0] - 0.003, h.p[1], h.p[2]));
     paint.add(box(0.016, 0.022, 0.175, 0.007).translate(h.p[0] + 0.012, h.p[1] + 0.004, h.p[2]));
-    // Tow eyes, bonnet pins and a fuel filler.
+    // Side marker lamps, window seals and a fuel filler.
+    for (const [z, c] of [[zF + arch + 0.09, '#8a4508'], [zR - arch - 0.1, '#7a0608']] as const) { const m = S.side(z, lerp(bot, S.topY(W * 0.9, z), 0.62)); trim.color(c).add(box(0.006, 0.02, 0.085, 0.003).applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(1, 0, 0), new THREE.Vector3(...m.n))).translate(...along(m, 0.001))); }
+    trim.color('#0b0c0d');
     metal.color('#c3c6c9').add(new THREE.CylinderGeometry(0.011, 0.011, 0.012, 12).translate(...along(S.topHit(W * 0.5, zN - 0.34), 0.004)));
     const fuel = S.side(zR - arch * 0.35 + 0.02, r + arch + 0.07);
     metal.color('#6d7175').add(new THREE.TorusGeometry(0.058, 0.003, 6, 32).rotateY(HALF).applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(1, 0, 0), new THREE.Vector3(...fuel.n))).translate(...along(fuel, 0.001)));
@@ -240,100 +252,6 @@ function build(spec: CarSpec, level: Level): CarGeometry {
     trim.color('#0a0a0b').add(tube([at(x0 * S.baseX * 1.2, zC - 0.1), at((x0 + x1) * 0.5 * S.baseX * 1.2, zC - 0.12), at(x1 * S.baseX * 1.2, zC - 0.17)], 0.007, 8));
   }
   if (!hatch && spec.id !== 'zephyr-lm') trim.color(DARK).add(new THREE.ConeGeometry(0.03, 0.055, 4).scale(0.45, 1, 1.9).translate(0, b.roof + 0.02, zRr + 0.05));
-  cabinInside(); rearWing(); exhaustsAndPlate(); decals();
-
-  function cabinInside() {
-    if (level === 2) { trim.color('#0a0b0c').add(box(S.baseX * 1.8, 0.4, (zC - zE) * 0.7).translate(0, cowlY - 0.3, mid)); trim.color('#dcdad2').add(new THREE.SphereGeometry(0.13, 8, 6).translate(S.baseX * 0.45, b.roof - 0.2, lerp(zRr, zRf, 0.3))); return; }
-    const floor = bot + 0.06, dashZ = zC - 0.34, seatZ = lerp(zRr, zRf, 0.42) - (spec.id === 'zephyr-lm' ? 0.12 : 0), wide = S.baseX - 0.05, driver = spec.id === 'zephyr-lm' ? 0 : wide * 0.5, sit = b.roof - 0.93;
-    trim.color('#0a0b0c').add(box(wide * 2, 0.03, zC - zE - 0.3).translate(0, floor, mid));
-    for (const s of [1, -1]) trim.color('#0f1113').add(box(0.04, cowlY - floor - 0.1, zC - zE - 0.4).translate(s * wide, (cowlY + floor) / 2 - 0.04, mid));
-    trim.color('#111315').add(box(wide * 1.94, 0.2, 0.36, 0.07).translate(0, cowlY - 0.13, dashZ)).add(box(0.34, 0.09, 0.2, 0.04).translate(driver, cowlY - 0.02, dashZ - 0.07));
-    trim.color('#0c0d0f').add(box(0.2, 0.26, 0.9, 0.04).translate(0, floor + 0.12, dashZ - 0.5)).add(box(wide * 1.9, 0.5, 0.05).translate(0, floor + 0.3, Math.max(zE + 0.3, seatZ - 0.62)));
-    metal.color('#8a8e92').add(rod([driver ? 0.02 : 0.3, floor + 0.24, dashZ - 0.34], [driver ? 0.02 : 0.3, floor + 0.38, dashZ - 0.36], 0.009)).add(new THREE.SphereGeometry(0.023, 10, 8).translate(driver ? 0.02 : 0.3, floor + 0.4, dashZ - 0.36));
-    const wheelAt = new THREE.Vector3(driver, cowlY - 0.04, dashZ - 0.3), tilt = 0.35;
-    const steer = new THREE.TorusGeometry(0.17, 0.016, 8, fine ? 30 : 12), hubG = box(0.3, 0.05, 0.02).translate(0, 0, 0);
-    trim.color('#101113').add(steer.rotateX(tilt).translate(...wheelAt.toArray())).add(hubG.rotateX(tilt).translate(...wheelAt.toArray()));
-    for (const x of driver ? [driver, -driver] : [0]) {
-      const c = x === driver ? '#1c1e21' : '#1c1e21';
-      trim.color(c).add(box(0.46, 0.13, 0.5, 0.05).translate(x, sit, seatZ + 0.06)).add(box(0.44, 0.62, 0.11, 0.05).rotateX(-0.24).translate(x, sit + 0.34, seatZ - 0.27)).add(box(0.27, 0.2, 0.09, 0.04).rotateX(-0.2).translate(x, sit + 0.7, seatZ - 0.36));
-      for (const s of [1, -1]) trim.add(box(0.07, 0.4, 0.17, 0.03).rotateX(-0.24).translate(x + s * 0.21, sit + 0.32, seatZ - 0.2)).add(box(0.06, 0.12, 0.42, 0.03).translate(x + s * 0.22, sit + 0.07, seatZ + 0.06));
-      trim.color('#a02018'); for (const s of [1, -1]) trim.add(box(0.05, 0.44, 0.012, 0.004).rotateX(-0.24).translate(x + s * 0.09, sit + 0.37, seatZ - 0.205));
-    }
-    // Driver: suit, arms on the wheel, helmet with visor.
-    const headAt: P3 = [driver, b.roof - 0.205, seatZ - 0.16], suit = '#23262b';
-    trim.color(suit).add(new THREE.CapsuleGeometry(0.15, 0.24, 5, 14).scale(1.12, 1, 0.78).rotateX(-0.2).translate(driver, sit + 0.33, seatZ - 0.12));
-    for (const s of [1, -1]) {
-      const sh: P3 = [driver + s * 0.185, sit + 0.48, seatZ - 0.13], el: P3 = [driver + s * 0.25, sit + 0.28, seatZ + 0.12], ha: P3 = [driver + s * 0.155, wheelAt.y + 0.03, wheelAt.z - 0.015];
-      trim.color(suit).add(rod(sh, el, 0.05, 10)).add(rod(el, ha, 0.038, 10)).add(new THREE.SphereGeometry(0.052, 10, 8).translate(...sh)).add(new THREE.SphereGeometry(0.046, 10, 8).translate(...el));
-      trim.color('#c9c6bd').add(new THREE.SphereGeometry(0.043, 10, 8).translate(...ha));
-      trim.color(suit).add(rod([driver + s * 0.1, sit + 0.12, seatZ - 0.02], [driver + s * 0.12, floor + 0.2, dashZ - 0.1], 0.07, 10));
-    }
-    trim.color('#dcdad2').add(new THREE.SphereGeometry(0.133, fine ? 24 : 12, 16).scale(0.93, 1, 1.08).translate(...headAt));
-    trim.color(st.stripeColor).add(new THREE.SphereGeometry(0.135, 24, 6, 0, Math.PI * 2, 0.3, 0.35).scale(0.93, 1, 1.08).translate(...headAt));
-    metal.color('#1a1d22').add(new THREE.SphereGeometry(0.1345, 24, 10, 0.35, Math.PI - 0.7, 1.15, 0.62).scale(0.95, 1, 1.1).translate(...headAt));
-    // Roll cage.
-    const hoopZ = seatZ - 0.5, y1 = b.roof - 0.075, xr = S.railX - 0.05, bars: [P3, P3][] = [[[wide - 0.04, floor, hoopZ], [wide - 0.05, cowlY - 0.05, hoopZ]], [[wide - 0.05, cowlY - 0.05, hoopZ], [xr, y1, hoopZ]], [[xr, y1, hoopZ], [xr, y1, zRf - 0.05]], [[xr, y1, zRf - 0.05], [wide - 0.06, cowlY - 0.04, zC - 0.26]]];
-    trim.color('#6c7074');
-    if (hoopZ > zE + 0.1 && fine) { for (const [p, q] of bars) for (const s of [1, -1]) trim.add(rod([p[0] * s, p[1], p[2]], [q[0] * s, q[1], q[2]], 0.019)); trim.add(rod([xr, y1, hoopZ], [-xr, y1, hoopZ], 0.019)).add(rod([xr, y1, hoopZ], [-wide + 0.05, floor + 0.2, hoopZ], 0.019)).add(rod([-xr, y1, hoopZ], [wide - 0.05, floor + 0.2, hoopZ], 0.019)); }
-  }
-
-  function rearWing() {
-    const kind = b.spoiler;
-    if (kind === 'none' || kind === 'duck') return;
-    if (kind === 'lip') {
-      if (!hatch) { trim.color(DARK).skin(20, 3, (u, v) => { const x = lerp(-0.8, 0.8, u) * W, z = zT + 0.1 + 0.05 * (x / W) ** 2 - v * 0.05; return [x, S.topY(Math.abs(x), zT + 0.1) + 0.004 + v * 0.035, z]; }, () => [0, 1, 0.6]); return; }
-      const z = zRr - 0.02, half = S.railX * 0.97;
-      paint.skin(18, 12, (u, v) => { const x = lerp(-half, half, u), a = v * Math.PI * 2, k = 1 - 0.12 * (x / half) ** 2; return [x, b.roof - 0.035 - 0.03 * (x / half) ** 2 + Math.sin(a) * 0.016, z - 0.13 * k + Math.cos(a) * 0.15 * k]; }, (p) => [0, p[1] - (b.roof - 0.035), 0.0001]);
-      return;
-    }
-    const lm = kind === 'lmwing', y = lm ? 1.03 : hatch ? b.roof + 0.14 : S.topY(0, zT + 0.2) + 0.33, z = lm ? zT + 0.12 : hatch ? zRr - 0.22 : zT + 0.12, half = W * (lm ? 0.95 : 0.88), chord = lm ? 0.36 : 0.29;
-    const foil = (yy: number, zz: number, c: number, tilt: number) => trim.color('#0d0f11').skin(8, 22, (u, v) => {
-      const a = v * Math.PI * 2, q = 0.5 + 0.5 * Math.cos(a), th = 0.13 * Math.sqrt(Math.max(0, q)) * (1 - q) * 2.1 + 0.004, dy = Math.sin(a) >= 0 ? th * 0.35 : -th, zz1 = (q - 0.5) * c, yy1 = dy * c - 0.05 * c * Math.sin(Math.PI * q);
-      // q = 1 is the trailing edge, at the back.
-      return [lerp(-half, half, u), yy + yy1 * Math.cos(tilt) + zz1 * Math.sin(tilt), zz - zz1 * Math.cos(tilt) + yy1 * Math.sin(tilt)];
-    }, (p) => [0, p[1] - yy, 0.0001 + (p[2] - zz) * 0.2]);
-    foil(y, z, chord, 0.12); foil(y + 0.075, z - chord * 0.56, chord * 0.36, 0.5);
-    for (const s of [1, -1]) {
-      trim.color('#101214').add(box(0.012, 0.25, chord + 0.16, 0.005).translate(s * half, y - 0.02, z - 0.04));
-      const foot = hatch ? b.roof - 0.06 : S.topY(W * 0.42, z + 0.16) - 0.02;
-      const sh = new THREE.Shape([[z + 0.2, foot], [z + 0.08, foot], [z - 0.02, y - 0.012], [z + 0.09, y - 0.012]].map(([p, q]) => new THREE.Vector2(p, q)));
-      trim.color('#17191b').add(new THREE.ExtrudeGeometry(sh, { depth: 0.014, bevelEnabled: false }).rotateY(-HALF).translate(s * W * 0.42 + 0.007, 0, 0));
-    }
-    if (lm) paint.add(box(0.018, 0.34, 0.95, 0.006).rotateX(-0.12).translate(0, S.topY(0, zR) + 0.2, zR - 0.18));
-  }
-
-  function exhaustsAndPlate() {
-    const at: P3[] = [], y = r0 + 0.075;
-    const tip = (x: number, R: number) => {
-      const z = S.end(false, x, y + 0.02).p[2];
-      metal.color('#a9adb2').add(new THREE.CylinderGeometry(R, R * 0.96, 0.17, fine ? 28 : 12, 1, true).rotateX(HALF).translate(x, y, z + 0.055)).color('#4d4a55').add(new THREE.CylinderGeometry(R * 0.88, R * 0.88, 0.16, 20, 1, true).rotateX(HALF).scale(1, 1, 1).translate(x, y, z + 0.06));
-      metal.color('#c9ccd0').add(new THREE.TorusGeometry(R * 0.94, R * 0.07, 6, fine ? 28 : 12).translate(x, y, z - 0.03));
-      trim.color('#020202').add(new THREE.CircleGeometry(R * 0.88, 18).rotateY(Math.PI).translate(x, y, z + 0.05));
-      at.push([x, y, z - 0.03]);
-    };
-    if (st.exhaust === 'corner2') { tip(W * 0.52, 0.052); tip(-W * 0.52, 0.052); }
-    else if (st.exhaust === 'corner4') for (const s of [1, -1]) { tip(s * W * 0.5, 0.043); tip(s * W * 0.62, 0.043); }
-    else if (st.exhaust === 'centre') { tip(0.065, 0.05); tip(-0.065, 0.05); }
-    else if (st.exhaust === 'side') for (const s of [1, -1]) { const h = S.side(zR + arch + 0.02, bot + 0.1), p: P3 = [s * (h.p[0] + 0.015), bot + 0.09, zR + arch + 0.1]; metal.color('#a9adb2').add(new THREE.CylinderGeometry(0.045, 0.045, 0.16, 18, 1, true).rotateX(HALF).rotateY(s * -0.5).translate(...p)); at.push([p[0], p[1], p[2] - 0.1]); }
-    else at.push([0.5, bot + 0.1, zT], [-0.5, bot + 0.1, zT]);
-    exhausts.push(...at.map((p) => new THREE.Vector3(...p)));
-  }
-
-  function decals() {
-    const quad = (f: (u: number, v: number) => Hit, uv: readonly [number, number, number, number], n = 8, off = 0.003, m = 5) => decal.grid(fine ? n : 3, fine ? m : 2, (u, v) => { const h = f(u, v); return { p: along(h, off), n: h.n }; }, (u, v) => [lerp(uv[0], uv[2], u), lerp(uv[1], uv[3], v)]);
-    const flip = (h: Hit): Hit => ({ p: [-h.p[0], h.p[1], h.p[2]], n: [-h.n[0], h.n[1], h.n[2]] });
-    /** Seen from outside, text runs towards the tail on the left flank and towards the nose on the right. */
-    const flank = (z: number, y: number, w: number, h: number, uv: readonly [number, number, number, number]) => { quad((u, v) => S.side(z + (0.5 - u) * w, y + (v - 0.5) * h), uv, 24, 0.005, h > 0.2 ? 40 : 5); quad((u, v) => flip(S.side(z + (u - 0.5) * w, y + (v - 0.5) * h)), uv, 24, 0.005, h > 0.2 ? 40 : 5); };
-    const doorZ = (doorF + doorR) / 2, doorY = lerp(bot + 0.1, S.topY(W * 0.92, doorZ), 0.47);
-    flank(doorZ, doorY, 0.44, 0.44, DECAL.number(st.number));
-    flank((zF - arch + doorF) / 2 + 0.02 > doorF ? zF - arch - 0.02 - 0.17 : doorF, bot + 0.16, 0.34, 0.06, DECAL.sponsor((st.sponsor + 3) % 8));
-    flank(lerp(doorR, zR + arch, 0.5) - 0.02 < zR + arch + 0.16 ? doorR + 0.3 : doorR, bot + 0.16, 0.34, 0.06, DECAL.sponsor((st.sponsor + 1) % 8));
-    // Screen banner, bonnet mark and number plates.
-    quad((u, v) => { const z = zRf + 0.03 + (1 - v) * 0.1, p = S.cabin(z, Math.abs(u - 0.5) * 1.6), n = Math.hypot(1, 1.4); return { p: [Math.sign(u - 0.5) * p[0], p[1], p[2]], n: [0, 1.4 / n, 1 / n] }; }, DECAL.sponsor(st.sponsor), 14, 0.005);
-    const plateY = lerp(r0, r1, 0.5), rearPlate = S.end(false, 0, plateY);
-    trim.color(DARK).add(box(0.4, 0.13, 0.014, 0.005).translate(0, plateY, rearPlate.p[2] - 0.004));
-    quad((u, v) => ({ p: [(0.5 - u) * 0.37, plateY + (v - 0.5) * 0.1, rearPlate.p[2] - 0.0125], n: [0, 0, -1] }), DECAL.plate(st.number), 1);
-  }
 
   // --- Panel gaps
   const far = new THREE.Vector4(90, 90, 91, 91), pad = (l: THREE.Vector4[], n: number) => [...l, ...Array.from({ length: n - l.length }, () => far)].slice(0, n);
@@ -344,10 +262,9 @@ function build(spec: CarSpec, level: Level): CarGeometry {
   ];
   const hx = W * 0.74, topSeams = [v4(hx, zC + 0.02, hx * 0.98, zF), v4(hx * 0.98, zF, W * 0.6, S.noseEdge(W * 0.6) - 0.08), v4(W * 0.6, S.noseEdge(W * 0.6) - 0.08, W * 0.3, S.noseEdge(W * 0.3) - 0.07), v4(W * 0.3, S.noseEdge(W * 0.3) - 0.07, 0, S.noseEdge(0) - 0.07), v4(W * 0.66, zE + 0.02, W * 0.7, zT + 0.12), v4(W * 0.7, zT + 0.12, 0, zT + 0.09), v4(hx, zC + 0.02, 0, zC + 0.05)];
 
-  const track = W - b.tyreWidth / 2 - 0.004, hubs = [new THREE.Vector3(track, r, zF), new THREE.Vector3(-track, r, zF), new THREE.Vector3(track, r, zR), new THREE.Vector3(-track, r, zR)];
   const pj = st.projectors[0]!, hp = S.end(true, pj[0] * W, lerp(f0, f1, pj[1])).p;
   return {
-    paint: paint.geometry(), glass: glass.geometry(), trim: trim.geometry(), metal: metal.geometry(), grille: grille.geometry(), lens: lens.geometry(), redLens: red.geometry(), head: head.geometry(), tail: tail.geometry(), liner: liner.geometry(), decal: decal.geometry(),
-    ...wheelGeometry(spec, st, level), hubs, headPos: [new THREE.Vector3(...hp), new THREE.Vector3(-hp[0], hp[1], hp[2])], exhausts, sideSeams: pad(sideSeams, SIDE_SEAMS), topSeams: pad(topSeams, TOP_SEAMS), sill, floor: bot, style: st,
+    paint: paint.geometry(), glass: glass.geometry(), trim: trim.geometry(), metal: metal.geometry(), grille: grille.geometry(), lens: lens.geometry(), redLens: red.geometry(), head: head.geometry(), tail: tail.geometry(), liner: liner.geometry(),
+    headPos: [new THREE.Vector3(...hp), new THREE.Vector3(-hp[0], hp[1], hp[2])], sideSeams: pad(sideSeams, SIDE_SEAMS), topSeams: pad(topSeams, TOP_SEAMS), sill, floor: bot,
   };
 }

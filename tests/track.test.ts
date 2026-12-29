@@ -9,7 +9,7 @@ describe.each(TRACKS.map((d) => d.id))('track %s', (id) => {
   const t = loadTrack(id);
   it('is a sensible closed loop', () => {
     expect(t.length).toBeGreaterThan(1200);
-    expect(t.length).toBeLessThan(5000);
+    expect(t.length).toBeLessThan(t.def.free ? 12000 : 5000);
     const a = t.at(0), b = t.at(t.length - 0.01);
     expect(Math.hypot(a.x - b.x, a.z - b.z)).toBeLessThan(0.1);
     // Total turning of a simple loop is one full revolution.

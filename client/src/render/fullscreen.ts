@@ -25,8 +25,8 @@ export class FullscreenPass {
     this.scene.add(mesh);
   }
 
-  render(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
-    renderer.setRenderTarget(target);
+  render(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null, face = 0, mip = 0) {
+    renderer.setRenderTarget(target, face, mip);
     renderer.render(this.scene, camera);
   }
 

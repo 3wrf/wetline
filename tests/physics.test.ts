@@ -75,6 +75,55 @@ describe.each(CARS)('$name', (spec) => {
   });
 });
 
+describe.each(CARS)('$name with driving help', (spec) => {
+  it('forgives a clumsy keyboard driver', () => {
+    const t = loadTrack('cinder'), g = t.gridSlot(0), c = createCarState(g.x, g.y, g.z, g.yaw), pace = t.speedProfile(spec, 0.86);
+    c.hint = g.index;
+    let key = 0, hits = 0, touching = 0, dist = 0;
+    const queue: number[] = [];
+    for (let time = 0; dist < t.length && time < 200; time += PHYSICS_DT) {
+      const p = t.at((c.hint + (7 + c.vf * 0.55) / t.step) * t.step), err = Math.atan2(Math.sin(Math.atan2(p.x - c.x, p.z - c.z) - c.yaw), Math.cos(Math.atan2(p.x - c.x, p.z - c.z) - c.yaw));
+      if (key === 0) { if (Math.abs(err) > 0.05) key = Math.sign(err); } else if (err * key < 0.018) key = 0;
+      queue.push(key);
+      stepCar(c, spec, { ...NO_INPUT, steer: queue.length > 26 ? queue.shift()! : 0, throttle: 1, assist: 1, pace }, t, PHYSICS_DT);
+      dist += c.vf * PHYSICS_DT;
+      if (c.hit > 1 && touching <= 0) hits++;
+      touching = c.hit > 0 ? 0.6 : touching - PHYSICS_DT;
+      expect(Math.abs(Math.atan2(c.vl, Math.max(1, c.vf)))).toBeLessThan(0.6);
+    }
+    expect(dist).toBeGreaterThanOrEqual(t.length);
+    expect(hits).toBeLessThan(4);
+  });
+  it('still leaves the driving to the player', () => {
+    const t = loadTrack('harrow'), g = t.at(60), c = createCarState(g.x, g.y, g.z, g.yaw);
+    c.hint = g.index; c.vf = 30; c.gear = Math.min(2, spec.gears.length - 1);
+    let left = false;
+    for (let i = 0; i < 16 / PHYSICS_DT; i++) { stepCar(c, spec, { ...NO_INPUT, throttle: 0.4, assist: 1 }, t, PHYSICS_DT); left ||= c.offRoad; }
+    expect(left).toBe(true);
+  });
+  it('never turns by itself, whatever the road does', () => {
+    for (const id of ['harrow', 'longway']) for (const lateral of [0, 4]) {
+      const t = loadTrack(id), g = t.at(400, lateral), c = createCarState(g.x, g.y, g.z, g.yaw + 0.05), yaw = c.yaw;
+      c.vf = 40; c.gear = Math.min(3, spec.gears.length - 1);
+      for (let i = 0; i < 1.5 / PHYSICS_DT; i++) { stepCar(c, spec, { ...NO_INPUT, throttle: 1, assist: 1 }, t, PHYSICS_DT); if (c.hit) break; expect(Math.abs(c.yaw - yaw)).toBeLessThan(0.002); }
+    }
+  });
+  it('answers a key at once and stops turning when it is let go', () => {
+    for (const v of [17, 33, 55]) {
+      const c = spawn(), yaw = c.yaw, x = c.x, z = c.z;
+      c.vf = v; c.gear = Math.min(3, spec.gears.length - 1);
+      run(c, spec, { steer: 1, throttle: 0.3, assist: 1 }, 0.5);
+      expect((c.x - x) * Math.cos(yaw) - (c.z - z) * Math.sin(yaw)).toBeGreaterThan(0.6);
+      const turning = c.yawRate;
+      run(c, spec, { throttle: 0.3, assist: 1 }, 0.3);
+      expect(Math.abs(c.yawRate)).toBeLessThan(turning * 0.12);
+      const after = c.yaw;
+      run(c, spec, { throttle: 0.3, assist: 1 }, 1);
+      expect(Math.abs(c.yaw - after)).toBeLessThan(0.02);
+    }
+  });
+});
+
 it('separates overlapping cars and swaps momentum', () => {
   const a = spawn(); a.vf = 30;
   const f = { x: Math.sin(a.yaw), z: Math.cos(a.yaw) };

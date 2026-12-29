@@ -92,7 +92,7 @@ function facade(dense: boolean) {
 export function city(site: Site) {
   const { ground, track, def, group, rand, lamps, place, startZone, outside, paint, density } = site;
   const dense = def.urban > 0.8, blocks: Placement[] = [], signs: Placement[] = [];
-  const tones = ['#8a8480', '#74787e', '#97897a', '#65686d', '#7f7268'].map((c) => new THREE.Color(c)), taken: [number, number, number][] = [];
+  const tones = ['#8a8480', '#74787e', '#97897a', '#65686d', '#7f7268'].map((c) => new THREE.Color(c)), taken: [number, number, number][] = site.taken.map((t) => [t.x, t.z, t.r]);
   const clear = (x: number, z: number, r: number) => ground.sample(x, z).dist > track.barrier + r + 1.5;
   const add = (x: number, z: number, w: number, d: number, h: number, yaw: number) => {
     const r = Math.hypot(w, d) / 2;

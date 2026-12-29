@@ -4,7 +4,13 @@ const WINDOW = 40;
 /** A struggling machine must not wait forty slow frames for help. */
 const WINDOW_MS = 700;
 /** Below this many frames a second, something has to give. */
-const SLOW_MS = 1000 / 48;
+const SLOW_MS = 1000 / 45;
+/** Smaller than this and the picture turns soft, which is worse to look at than a few lost frames. */
+export const MIN_SCALE = 0.7;
+/** Except when driving itself would suffer: under about 33 frames a second, a little more goes. */
+const LAST_SCALE = 0.62, CRAWL_MS = 30;
+/** Menus show one car up close, where softness is plain to see and a frame or two is not. */
+const MENU_SCALE = 0.9;
 const FAST_MS = 1000 / 58;
 
 export type Step = { scale: number } | { quality: QualityId } | null;
@@ -29,14 +35,16 @@ export class AutoQuality {
     const mid = this.samples.sort((a, b) => a - b)[n >> 1]!;
     this.samples = [];
     this.spent = 0;
+    const floor = mayChangeDetail ? MENU_SCALE : mid > CRAWL_MS ? LAST_SCALE : MIN_SCALE;
+    if (scale < floor && mayChangeDetail) return { scale: floor };
     if (mid > SLOW_MS) {
       this.calm = 0;
       // Hopeless as it stands: go straight to the lightest settings, even mid-race.
       if (mid > SLOW_MS * 2.6 && quality !== 'low') return { quality: 'low' };
       const next = mayChangeDetail ? (quality === 'high' ? 'medium' : quality === 'medium' ? 'low' : null) : null;
       // Far off the pace: changing detail saves several slow rounds of resizing.
-      if (next && (mid > SLOW_MS * 1.6 || scale <= 0.7)) return { quality: next };
-      return scale > 0.56 ? { scale: Math.max(0.55, scale * Math.max(0.75, Math.sqrt(SLOW_MS / mid))) } : null;
+      if (next && (mid > SLOW_MS * 1.6 || scale <= 0.9)) return { quality: next };
+      return scale > floor + 0.01 ? { scale: Math.max(floor, scale * Math.max(0.75, Math.sqrt(SLOW_MS / mid))) } : null;
     }
     // Climb back slowly, or it would oscillate.
     if (mid < FAST_MS && scale < 1 && ++this.calm >= 6) { this.calm = 0; return { scale: Math.min(1, scale + 0.08) }; }

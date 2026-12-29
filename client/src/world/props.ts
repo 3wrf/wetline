@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { mulberry32 } from '@shared/math.ts';
 import { START_S } from '@shared/track/track.ts';
 import type { Lamp } from '../render/lightField.ts';
+import { G } from '../render/globals.ts';
 import { patchLit } from '../render/patch.ts';
 import { NO_REFLECT } from '../render/planarReflection.ts';
 import type { Ground } from './ground.ts';
@@ -12,11 +13,15 @@ import { city } from './city.ts';
 import { foliage } from './foliage.ts';
 import { box, build, cyl, glow, type Beam, type Part, type Site } from './kit.ts';
 import { fences, landmarks, mountains } from './landmarks.ts';
+import { haunt } from './haunt.ts';
+import { openRoad } from './openRoad.ts';
+import { SKIES } from './sky.ts';
 import * as tex from './textures.ts';
+import { venue } from './venue.ts';
 
-export interface Props { group: THREE.Group; lamps: Lamp[]; beams: Beam[]; setStartLights(lit: number, go: boolean): void; animate(dt: number): void }
+export interface Props { group: THREE.Group; lamps: Lamp[]; beams: Beam[]; setStartLights(lit: number, go: boolean): void; animate(dt: number, eye: THREE.Vector3): void; trunks: Site['trunks'] }
 
-const painted = () => patchLit(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.15 }), { key: 'painted' });
+const painted = () => patchLit(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.15 }), { key: 'painted', snow: 0.95 });
 
 export function buildProps(ground: Ground, density: number): Props {
   const track = ground.track, def = track.def, group = new THREE.Group(), rand = mulberry32(def.seed ^ 0x5bd1e995);
@@ -31,13 +36,19 @@ export function buildProps(ground: Ground, density: number): Props {
   const startZone = (s: number) => Math.abs(s - START_S + 10) < 130;
   const warm = new THREE.Color(def.urban > 0.8 ? '#ffc98f' : '#ffd9ae');
 
-  const lit = def.sky !== 'dusk', site: Site = { ground, track, def, density, group, lamps, beams, rand, paint, outside, lit, place, startZone };
-  barriers(); streetLamps(); floodlights(); stands(); trackside();
+  const lit = SKIES[def.sky].dark > 0.9 && !def.haunted, site: Site = { ground, track, def, density, group, lamps, beams, rand, paint, outside, lit, place, startZone, lod: [], trunks: [], taken: [], live: [] };
+  G.uTunnel.value[1]!.w = 0;
+  if (def.free) openRoad(site); else { barriers(); streetLamps(); floodlights(); if (!def.haunted) stands(); trackside(); }
   foliage(site); fences(site); mountains(site);
   if (def.urban > 0) city(site);
-  const animate = landmarks(site) ?? (() => {});
-  const setStartLights = gantry();
-  return { group, lamps, beams, setStartLights, animate };
+  if (def.haunted) haunt(site);
+  const mark = landmarks(site), setStartLights = def.free ? () => {} : gantry();
+  const animate = (dt: number, eye: THREE.Vector3) => {
+    mark?.(dt);
+    for (const f of site.live) f(dt, eye);
+    for (const l of site.lod) { const d = Math.hypot(l.x - eye.x, l.z - eye.z); l.object.visible = d >= l.from && d < l.to && !(l.block && Math.hypot(l.block.x - eye.x, l.block.z - eye.z) >= l.block.far); }
+  };
+  return { group, lamps, beams, setStartLights, animate, trunks: site.trunks };
 
   /** Concrete barrier or steel guard rail all the way round, tyre walls on the outside of tight corners, and sponsor boards. */
   function barriers() {
@@ -70,12 +81,12 @@ export function buildProps(ground: Ground, density: number): Props {
       }
     }
     const concrete = patchLit(new THREE.MeshStandardMaterial({ ...scan('concrete'), color: '#b9b8b6' }), {
-      key: 'barrier', color: 'diffuseColor.rgb *= .75 + .35 * vnoise(vWorld.xz * .3); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.03), .5 * smoothstep(.35, .0, fract(vWorld.y)) * vnoise(vWorld.xz * .8));',
+      key: 'barrier', snow: 0.95, color: 'diffuseColor.rgb *= .75 + .35 * vnoise(vWorld.xz * .3); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.03), .5 * smoothstep(.35, .0, fract(vWorld.y)) * vnoise(vWorld.xz * .8));',
       surface: 'roughnessFactor *= 1. - .35 * uWetness;',
     });
-    group.add(instanced(country ? rail : wall, country ? patchLit(new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.85, roughness: 0.42 }), { key: 'rail' }) : concrete, walls, { cast: true }));
+    group.add(instanced(country ? rail : wall, country ? patchLit(new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.85, roughness: 0.42 }), { key: 'rail', snow: 0.9 }) : concrete, walls, { cast: true }));
     group.add(instanced(stack, paint, tyres, { layer: NO_REFLECT }));
-    group.add(instanced(box(0.05, 1.0, 1).translate(0, 0.52, 0), patchLit(new THREE.MeshStandardMaterial({ roughness: 0.5 }), { key: 'belt' }), belts));
+    group.add(instanced(box(0.05, 1.0, 1).translate(0, 0.52, 0), patchLit(new THREE.MeshStandardMaterial({ roughness: 0.5 }), { key: 'belt', snow: 0.8 }), belts));
     if (boards.length) {
       const board = new THREE.PlaneGeometry(1, 0.62).rotateY(-Math.PI / 2).translate(-0.02, 0.62, 0);
       const mat = patchLit(new THREE.MeshStandardMaterial({ map: tex.bannerAtlas(), roughness: 0.45, side: THREE.DoubleSide }), {
@@ -142,6 +153,14 @@ export function buildProps(ground: Ground, density: number): Props {
     for (const x of [-W / 2, -W / 6, W / 6, W / 2]) parts.push({ g: cyl(0.13, 0.13, 9.3, 8), at: [x, 4.6, -7.6], color: '#45494c' }, { g: box(0.18, 0.3, 9), at: [x, 8.9, -4.4], color: '#45494c' });
     const strip = box(W - 1, 0.07, 0.16).translate(0, 8.55, -1.2);
     const places: Placement[] = [], people: Placement[] = [];
+    const seat = (p: Placement, rows: number, W: number) => {
+      const c = Math.cos(p.yaw), n = Math.sin(p.yaw);
+      for (let r = 0; r < rows; r++) for (let x = -W / 2 + 0.5; x < W / 2 - 0.4; x += 0.56) {
+        if (rand() > 0.82 * density + 0.08) continue;
+        const lx = x + (rand() - 0.5) * 0.12, lz = -r * 0.92 + 0.12;
+        people.push({ x: p.x + lx * c + lz * n, y: p.y + 0.5 + r * 0.46, z: p.z - lx * n + lz * c, yaw: p.yaw + (rand() - 0.5) * 0.7, sx: 0.92 + rand() * 0.14, color: shirts[Math.floor(rand() * shirts.length)], extra: rand() * 100 });
+      }
+    };
     const shirts = ['#8a2a2a', '#c9c4b8', '#20364f', '#2f4a36', '#b98a2c', '#55585c', '#1b1c1e', '#77401f', '#8fa3b0'].map((c) => new THREE.Color(c));
     const count = def.urban > 0.8 ? 3 : 4;
     for (let i = 0; i < count; i++) {
@@ -150,13 +169,9 @@ export function buildProps(ground: Ground, density: number): Props {
       const yaw = p.yaw + (outside > 0 ? -Math.PI / 2 : Math.PI / 2);
       places.push({ x: p.x, y: p.y - 0.35, z: p.z, yaw });
       if (lit) lamps.push({ x: p.x, y: p.y + 8, z: p.z, color: new THREE.Color('#fff0da'), power: 1.2, height: 7 });
-      const c = Math.cos(yaw), n = Math.sin(yaw);
-      for (let r = 0; r < rows; r++) for (let x = -W / 2 + 0.5; x < W / 2 - 0.4; x += 0.56) {
-        if (rand() > 0.82 * density + 0.08) continue;
-        const lx = x + (rand() - 0.5) * 0.12, lz = -r * 0.92 + 0.12;
-        people.push({ x: p.x + lx * c + lz * n, y: p.y - 0.35 + 0.5 + r * 0.46, z: p.z - lx * n + lz * c, yaw: yaw + (rand() - 0.5) * 0.7, sx: 0.92 + rand() * 0.14, color: shirts[Math.floor(rand() * shirts.length)], extra: rand() * 100 });
-      }
+      seat(places[i]!, rows, W);
     }
+    venue(site, seat);
     // Knots of people behind the fence elsewhere.
     for (let i = 0; i < 26 * density; i++) {
       const s = rand() * track.length, side = rand() < 0.5 ? 1 : -1, face = side > 0 ? -Math.PI / 2 : Math.PI / 2;

@@ -9,15 +9,15 @@ import { box, build, cyl, glow, type Part, type Site } from './kit.ts';
 export function mountains(site: Site) {
   const { ground, def, group } = site;
   if (def.urban > 0.8) return;
-  const alpine = def.urban === 0, r = mulberry32(def.seed + 5), amp = alpine ? 330 : 95, cx = ground.min.x + ground.size / 2, cz = ground.min.y + ground.size / 2;
-  const phase = Array.from({ length: 24 }, () => r() * 6.283);
+  const alpine = def.urban === 0, r = mulberry32(def.seed + 5), amp = def.id === 'frosthorn' ? 900 : def.free ? 680 : def.haunted ? 190 : alpine ? 330 : 95, cx = ground.min.x + ground.size / 2, cz = ground.min.y + ground.size / 2;
+  const phase = Array.from({ length: 40 }, () => r() * 6.283);
   /** Sums of folded sines round the ring make sharp crests that join up seamlessly. */
   const ridge = (a: number, k0: number) => { let v = 0, w = 1, t = 0; for (let i = 0; i < 6; i++) { v += (1 - Math.abs(Math.sin(a * (k0 * 2 ** i) / 2 + phase[i + k0]!))) * w; t += w; w *= 0.5; } return v / t; };
-  const N = 300, R = 26, r0 = ground.size / 2 + 330, r1 = 2050, pos: number[] = [], index: number[] = [];
+  const grand = def.id === 'frosthorn' || !!def.free, N = def.id === 'frosthorn' || def.free ? 460 : 300, R = def.id === 'frosthorn' || def.free ? 80 : 26, r0 = ground.size / 2 + 330, r1 = Math.max(2050, r0 + 1500), pos: number[] = [], index: number[] = [];
   for (let j = 0; j <= R; j++) for (let i = 0; i <= N; i++) {
     const a = ((i % N) / N) * 6.283185, t = j / R, rad = r0 + (r1 - r0) * t ** 1.25;
-    const near = ridge(a, 5) * Math.exp(-(((t - 0.33) / 0.17) ** 2)) * 0.5, far = ridge(a + t * 0.2, 7) ** 1.2 * smoothstep(0.35, 0.85, t), rough = ridge(a * 1 + t * 3, 9) * 0.1 * smoothstep(0, 0.3, t);
-    pos.push(cx + Math.cos(a) * rad, -14 + amp * (near + far + rough) , cz + Math.sin(a) * rad);
+    const near = ridge(a, 5) * Math.exp(-(((t - 0.33) / 0.17) ** 2)) * 0.5, far = ridge(a + t * (grand ? 0.45 : 0.2), 7) ** (grand ? 2.1 : 1.2) * (grand ? 1.5 : 1) * smoothstep(0.35, 0.85, t), rough = grand ? (ridge(a * 2 + t * 5, 11) - 0.5) * 0.34 * smoothstep(0.1, 0.45, t) + (ridge(a * 5 - t * 11, 13) - 0.5) * 0.12 * smoothstep(0.1, 0.4, t) : ridge(a * 1 + t * 3, 9) * 0.1 * smoothstep(0, 0.3, t);
+    pos.push(cx + Math.cos(a) * rad, (def.free ? 6 : -14) + amp * (near + far + rough) , cz + Math.sin(a) * rad);
     if (j < R && i < N) { const v = j * (N + 1) + i; index.push(v, v + 1, v + N + 1, v + 1, v + N + 2, v + N + 1); }
   }
   const g = new THREE.BufferGeometry();
@@ -26,7 +26,7 @@ export function mountains(site: Site) {
   g.computeVertexNormals();
   const rock = scan('rock'), forest = scan('forest');
   const mat = patchLit(new THREE.MeshStandardMaterial({ roughness: 0.95, side: THREE.DoubleSide }), {
-    key: `mountain${alpine}`, uniforms: { tRock: { value: rock.map }, tForest: { value: forest.map } }, fragmentHead: 'uniform sampler2D tRock, tForest;',
+    key: `mountain${alpine}${!!def.free}`, uniforms: { tRock: { value: rock.map }, tForest: { value: forest.map } }, fragmentHead: 'uniform sampler2D tRock, tForest;',
     color: /* glsl */ `{
       vec3 n = inverseTransformDirection(normalize(vNormal), viewMatrix); if (n.y < 0.) n = -n;
       vec3 stone = texture2D(tRock, vWorld.xz / 160.).rgb * .55 + texture2D(tRock, vec2(vWorld.x + vWorld.z, vWorld.y) / 90.).rgb * .45;
@@ -34,7 +34,9 @@ export function mountains(site: Site) {
       float trees = smoothstep(.62, .8, n.y + (vnoise(vWorld.xz * .02) - .5) * .3) * smoothstep(${alpine ? '190., 110.' : '400., 300.'}, vWorld.y + 60. * vnoise(vWorld.xz * .012));
       vec3 wood = mix(vec3(.022, .036, .022), vec3(.05, .066, .034), vnoise(vWorld.xz * .15)) * (.6 + .8 * vnoise(vWorld.xz * .6));
       diffuseColor.rgb = mix(stone * .5, wood, trees);
-      ${alpine ? 'float snow = smoothstep(195., 245., vWorld.y + 50. * vnoise(vWorld.xz * .02)) * smoothstep(.5, .72, n.y + .15 * vnoise(vWorld.xz * .05)); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.72, .76, .84), snow);' : ''}
+      float sheer = smoothstep(.45, .68, n.y + (vnoise(vWorld.xz * .05) - .5) * .3 + (vnoise(vWorld.xz * .013 + vWorld.y * .01) - .5) * .25);
+      if (uSeason.y > 0. || uSeason.z > 0.) diffuseColor.rgb = mix(diffuseColor.rgb, wood.g * mix(vec3(1.), mix(vec3(5., 2., .5), vec3(4., 3., .6), vnoise(vWorld.xz * .3)), uSeason.y) + uSeason.z * vec3(.012, .03, .004), trees * step(.45, vnoise(vWorld.xz * .035)) * max(uSeason.y, uSeason.z));
+      ${alpine ? 'float snow = smoothstep(195., 245., vWorld.y + 330. * uSeason.x + 50. * vnoise(vWorld.xz * .02)) * smoothstep(.5, .72, n.y + .15 * vnoise(vWorld.xz * .05)); diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.8, .85, .93), max(snow, uSeason.x * smoothstep(.5, .66, n.y + (vnoise(vec2(vWorld.x + vWorld.z, vWorld.y * .35) * .06) - .5) * .28 + (vnoise(vWorld.xz * .11) - .5) * .12) * mix(1., .55 + .45 * vnoise(vWorld.xz * .5), trees))); ' : ''}
     }`,
   });
   const mesh = new THREE.Mesh(g, mat);
@@ -79,13 +81,14 @@ export function landmarks(site: Site): ((dt: number) => void) | null {
     lamps.push({ x: best.x, y: y + 12, z: best.z, color: new THREE.Color('#ff9ad0'), power: 1.6, height: 14 });
     return (dt) => { wheel.rotation.z += dt * 0.035; rim.uniforms.uTime!.value += dt; for (const p of pods) p.rotation.z = -wheel.rotation.z; };
   }
-  if (def.id === 'cinder') {
+  if (def.id === 'cinder' || def.id === 'frosthorn' || def.free) {
     // Log cabins with their lamps lit, set back among the pines.
     const cabins: Placement[] = [], smoke: Placement[] = [];
-    for (let s = 60; s < track.length && cabins.length < 9; s += 40) {
-      const side = rand() < 0.5 ? 1 : -1, p = track.at(s + rand() * 30, side * (track.barrier + 15 + rand() * 9)), g = ground.sample(p.x, p.z);
-      if (startZone(s) || g.dist < track.barrier + 12 || Math.abs(ground.sample(p.x + 6, p.z).height - ground.sample(p.x - 6, p.z).height) > 4) continue;
-      s += 150;
+    for (let s = 60; s < track.length && cabins.length < (def.free ? 22 : 9); s += 40) {
+      const side = rand() < 0.5 ? 1 : -1, p = track.at(s + rand() * 30, side * (track.barrier + (def.free ? 34 : 15) + rand() * (def.free ? 60 : 9))), g = ground.sample(p.x, p.z);
+      if ((!def.free && startZone(s)) || (track.terrain.lake && g.height < track.terrain.lake.level + 4) || (track.tunnel && s > track.tunnel[0] - 60 && s < track.tunnel[1] + 60) || g.dist < track.barrier + 12 || site.taken.some((t) => Math.hypot(t.x - p.x, t.z - p.z) < t.r + 7) || Math.abs(ground.sample(p.x + 6, p.z).height - ground.sample(p.x - 6, p.z).height) > 4) continue;
+      s += def.free ? 330 : 150;
+      if (def.free) site.trunks.push({ x: p.x, z: p.z, r: 5 });
       cabins.push({ x: p.x, y: g.height, z: p.z, yaw: p.yaw + (side > 0 ? -Math.PI / 2 : Math.PI / 2) + (rand() - 0.5) * 0.6 });
       lamps.push({ x: p.x, y: g.height + 3, z: p.z, color: new THREE.Color('#ffb060'), power: 3, height: 4 });
       for (let k = 0; k < 7; k++) smoke.push({ x: p.x, y: g.height + 7, z: p.z, yaw: 0, sx: 1, extra: k + rand() });
@@ -102,7 +105,7 @@ export function landmarks(site: Site): ((dt: number) => void) | null {
 
     // Split-rail fence through the open stretches, and fireflies where it is darkest.
     const rails: Placement[] = [];
-    for (let s = 0; s < track.length; s += 3) if (Math.sin(s * 0.013) > 0.25) for (const side of [1, -1]) { const p = track.at(s, side * (track.barrier + 3.4)), g = ground.sample(p.x, p.z); if (g.dist > track.barrier + 2.4) rails.push({ x: p.x, y: g.height, z: p.z, yaw: p.yaw }); }
+    if (!def.free) for (let s = 0; s < track.length; s += 3) if (Math.sin(s * 0.013) > 0.25) for (const side of [1, -1]) { const p = track.at(s, side * (track.barrier + 3.4)), g = ground.sample(p.x, p.z); if (g.dist > track.barrier + 2.4) rails.push({ x: p.x, y: g.height, z: p.z, yaw: p.yaw }); }
     group.add(instanced(build([{ g: cyl(0.08, 0.1, 1.4, 6), at: [0, 0.6, 0], color: '#5b4632' }, { g: box(0.07, 0.12, 3.1), at: [0, 1.05, 1.5], color: '#6d553d' }, { g: box(0.07, 0.12, 3.1), at: [0, 0.6, 1.5], color: '#644d37' }]), paint, rails, { cast: true, tile: 150 }));
     const wisp = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, uniforms: { uTime: { value: 0 } },
