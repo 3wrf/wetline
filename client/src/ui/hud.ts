@@ -18,8 +18,10 @@ export class Hud {
   private readonly note = h('div', { className: 'note', aria: { live: 'polite' } });
   private readonly lights = h('div', { className: 'lights' }, ...Array.from({ length: 5 }, () => h('i')));
   private readonly goSign = h('div', { className: 'gosign' }, 'Go');
+  private readonly corner = h('div', { className: 'corner' }, h('i'), h('i'), h('i'), h('b', null, 'Brake'));
   private readonly song = h('div', { className: 'song', aria: { live: 'polite' } }, h('b'), h('span'));
   private songUntil = 0;
+  private cornerUntil = 0;
   private readonly ping = h('span', { className: 'ping' });
   private readonly names = h('div', { className: 'names' });
   private readonly tags = new Map<number, HTMLElement>();
@@ -31,7 +33,7 @@ export class Hud {
 
   constructor(private readonly root: HTMLElement) {
     root.append(
-      this.names, this.place, this.order, this.mapBox, this.lights, this.goSign, this.note,
+      this.names, this.place, this.order, this.mapBox, this.lights, this.goSign, this.corner, this.note,
       h('div', { className: 'times' }, h('span', null, 'Lap'), this.lap, h('span', null, 'Time'), this.now, h('span', null, 'Best'), this.best),
       h('div', { className: 'dash' }, this.revs,
         h('div', { className: 'read' }, this.gear, h('span', null, 'Gear'), this.speed, h('span', null, 'km/h')),
@@ -44,6 +46,7 @@ export class Hud {
     this.root.hidden = !track;
     this.note.className = 'note';
     this.noteUntil = 0;
+    this.cornerUntil = 0;
     this.position = 0;
     this.bestLap = 0;
     this.order.replaceChildren();
@@ -82,6 +85,10 @@ export class Hud {
     [...this.lights.children].forEach((el, i) => el.classList.toggle('on', i < s.lights));
     this.lights.classList.toggle('show', s.countdown > 0 && s.countdown <= 5);
     this.goSign.classList.toggle('show', s.go);
+    // Long enough to be read, even if the speed is right again at once.
+    if (s.corner) this.cornerUntil = performance.now() + 450;
+    this.corner.classList.toggle('show', performance.now() < this.cornerUntil && !s.free);
+    if (s.corner) this.corner.classList.toggle('left', s.corner > 0);
     put(this.ping, s.rtt ? `${Math.round(s.rtt)} ms` : '');
     this.map?.update(s.cars);
     if (!s.free) this.standings(s);

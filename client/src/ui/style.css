@@ -300,6 +300,12 @@ tr.you td { color: var(--signal); }
 .lights.show { opacity: 1; transform: translate(-50%, 0); }
 .lights i { width: 2.5rem; height: 2.5rem; border-radius: 50%; background: #2a1514; transition: background-color 60ms, box-shadow 60ms; }
 .lights i.on { background: #ff2f1c; box-shadow: 0 0 1.4rem rgb(255 47 28 / 0.75); }
+.corner { left: 50%; top: 26%; display: flex; align-items: center; gap: 0.25rem; opacity: 0; transform: translate(-50%, 0); transition: opacity 0.16s; }
+.corner.show { opacity: 1; }
+.corner i { width: 2.1rem; height: 3.4rem; background: #ff4a33; clip-path: polygon(0 0, 45% 0, 100% 50%, 45% 100%, 0 100%, 55% 50%); }
+.corner.left i { transform: scaleX(-1); }
+.corner b { font: 700 2rem/1 var(--head); color: #fff; margin: 0 0.8rem; text-shadow: 0 1px 6px rgb(0 0 0 / 0.7); }
+.corner.left b { order: 0; } .corner:not(.left) b { order: -1; }
 .gosign { left: 50%; top: 20%; font: 700 8rem/1 var(--head); color: var(--good); opacity: 0; transform: translate(-50%, -50%) scale(1.35); transition: opacity 0.35s, transform 0.5s var(--ease); }
 .gosign.show { opacity: 1; transform: translate(-50%, -50%) scale(1); transition-duration: 60ms, 0.18s; }
 .song { right: 2rem; top: 9.6rem; display: grid; justify-items: end; padding: 0.45rem 0.8rem; background: rgb(10 12 14 / 0.62); opacity: 0; transform: translateX(1.2rem); transition: opacity 0.4s, transform 0.5s var(--ease); }

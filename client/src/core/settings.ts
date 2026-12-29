@@ -7,10 +7,10 @@ import { QUALITY, type QualityId } from '../render/quality.ts';
 
 /** How much the car helps. `help` feeds the steering and stability; `brake` slows for corners. */
 export const DRIVING = {
-  relaxed: { help: 1, brake: false, note: 'You do all the driving. The car only stops slides from getting away.' },
-  guided: { help: 1, brake: true, note: 'Like Relaxed, and the car also brakes for corners by itself.' },
-  balanced: { help: 0.7, brake: false, note: 'Less slide control, so the car can get loose.' },
-  pure: { help: 0, brake: false, note: 'No help at all. Best with a gamepad.' },
+  relaxed: { help: 1, brake: false, note: 'Easy to turn, and you do all the driving.' },
+  guided: { help: 1, brake: true, note: 'Easiest. The car also brakes for corners.' },
+  balanced: { help: 0.7, brake: false, note: 'Turns less, and the car can get loose.' },
+  pure: { help: 0, brake: false, note: 'Real grip, no help. Hard. Best with a gamepad.' },
 } as const;
 export type DrivingId = keyof typeof DRIVING;
 

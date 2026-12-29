@@ -94,6 +94,14 @@ describe.each(CARS)('$name with driving help', (spec) => {
     expect(dist).toBeGreaterThanOrEqual(t.length);
     expect(hits).toBeLessThan(4);
   });
+  it('turns hard enough for a keyboard, and still turns while braking', () => {
+    for (const [v, brake, least] of [[33, 0, 30], [33, 1, 42], [55, 1, 32]] as const) {
+      const c = spawn(), yaw = c.yaw; c.vf = v; c.gear = Math.min(3, spec.gears.length - 1);
+      run(c, spec, { steer: 1, brake, throttle: brake ? 0 : 0.5, assist: 1 }, 1);
+      expect((c.yaw - yaw) * 57.3, `${v} m/s brake ${brake}`).toBeGreaterThan(least);
+      expect(Math.abs(Math.atan2(c.vl, c.vf))).toBeLessThan(0.15);
+    }
+  });
   it('still leaves the driving to the player', () => {
     const t = loadTrack('harrow'), g = t.at(60), c = createCarState(g.x, g.y, g.z, g.yaw);
     c.hint = g.index; c.vf = 30; c.gear = Math.min(2, spec.gears.length - 1);

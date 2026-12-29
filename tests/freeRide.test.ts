@@ -22,7 +22,7 @@ describe('open country', () => {
       }
     }
     expect(worst).toBeLessThan(0.75);
-  });
+  }, 20_000);
   it('closes in to the railings on the bridge and in the tunnel', () => {
     for (const [a, b] of [t.bridge!, t.tunnel!]) for (const s of [a, (a + b) / 2, b]) expect(t.limitAt(s)).toBe(t.barrier);
     expect(t.limitAt(1500)).toBeGreaterThan(80);

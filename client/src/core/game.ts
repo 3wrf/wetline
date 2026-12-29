@@ -36,6 +36,8 @@ export interface HudState {
   lights: number; go: boolean;
   /** Driving for pleasure: nothing is being counted. */
   free: boolean;
+  /** Coming into a corner too fast: 1 for a left, -1 for a right, 0 when the speed is fine. */
+  corner: number;
 }
 export interface GameEvents {
   room(room: RoomState, you: number): void;
@@ -560,7 +562,19 @@ export class Game {
     this.events.labels(out);
   }
 
+  private warned = 0;
+  /** The pace holds the braking point for every corner, so passing it by a margin is the moment to say so. */
+  private tooFast() {
+    const c = this.car, t = this.track, i = c.hint + Math.round((c.vf * 0.4) / t.step), over = c.vf / this.pace![i % t.count]!;
+    if (c.vf < 18 || over < (this.warned ? 1.08 : 1.17)) return (this.warned = 0);
+    if (this.warned) return this.warned;
+    let most = 0;
+    for (let k = 0; k * t.step < 20 + c.vf * 2.6; k++) { const b = t.lineCurvature[(c.hint + k) % t.count]!; if (Math.abs(b) > Math.abs(most)) most = b; }
+    return (this.warned = Math.sign(most));
+  }
+
   private hud(now: number): HudState {
+    const mode = DRIVING[this.settings.driving];
     const c = this.car, p = this.progress, room = this.room!, spec = this.tuned;
     const list = [...this.remotes].map(([id, r]) => ({ id, name: r.name, you: false, d: r.car.net.distance, finished: !!(r.car.net.flags & FLAG.finished) }));
     if (this.view) list.push({ id: this.you, name: this.settings.profile.name, you: true, d: p!.distance, finished: p!.finished });
@@ -573,6 +587,7 @@ export class Game {
       lapMs: raceMs > 0 ? (p?.currentLapMs(raceMs) ?? 0) : 0, bestMs: p?.bestLapMs ?? 0, lastMs: p?.lastLapMs ?? 0,
       countdown: raceMs < 0 && !this.track.def.free ? Math.ceil(-raceMs / 1000) : 0,
       wrongWay: !!this.view && !this.track.def.free && Math.sin(c.yaw) * at.tx + Math.cos(c.yaw) * at.tz < -0.35 && c.vf > 4,
+      corner: this.view && !p?.finished && raceMs > 0 && !this.track.def.free && mode.help > 0 && !mode.brake ? this.tooFast() : 0,
       finished: !!p?.finished, free: !!this.track.def.free,
       standings: list.map((x) => ({ id: x.id, name: x.name, you: x.you, gapM: x.d - mine, finished: x.finished })),
       cars: [...[...this.remotes.values()].map((r) => ({ x: r.pose.x, z: r.pose.z, you: false })), ...(this.view ? [{ x: c.x, z: c.z, you: true }] : [])],

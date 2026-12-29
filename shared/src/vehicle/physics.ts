@@ -57,6 +57,13 @@ const tyre = (slip: number) => Math.sin(C * Math.atan(B * slip));
 const slipFor = (share: number) => Math.tan(Math.asin(clamp(share, -0.97, 0.97)) / C) / B;
 export const PEAK_SLIP = Math.tan(Math.PI / 2 / C) / B;
 
+/**
+ * Driving help also gives the tyres this much more sideways hold than real ones. True grip turns a car
+ * 25 degrees a second at motorway speed, which on a keyboard feels like steering a lorry.
+ */
+export const TURN_HELP = 0.6;
+/** Speed lost to a fully held turn at racing speed, in m/s each second. */
+const SCRUB = 8;
 const BOOST_POWER = 0.42;
 const BOOST_DRAIN = 1 / 4.2;
 export const CAR_HALF_LENGTH = 2.25;
@@ -79,8 +86,10 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   const L = spec.cgToFront + spec.cgToRear;
   const speed = Math.hypot(c.vf, c.vl);
   const open = !!track.def.free, wild = open && Math.abs(tp.lateral) > track.halfWidth + 3;
-  const mu = spec.grip * (c.offRoad ? (open ? 0.78 : 0.62) : 1);
   const dirDot = Math.sin(c.yaw) * tp.tx + Math.cos(c.yaw) * tp.tz;
+
+  const help = clamp(input.assist ?? 0, 0, 1);
+  const mu = spec.grip * (c.offRoad ? (open ? 0.78 : 0.62 + 0.13 * help) : 1), hold = 1 + TURN_HELP * help * clamp((speed - 4) / 8, 0, 1);
 
   // --- Steering: rate limited, and capped near the angle the front tyres can use at this speed.
   const usable = Math.atan((L * mu * GRAVITY * 1.05) / Math.max(speed * speed, 1)) + PEAK_SLIP * 0.95;
@@ -89,25 +98,24 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   // Leaning into a slide: the wheels follow the direction of travel, as real caster does.
   const caster = clamp(beta * 0.75, -0.42, 0.42);
   const target = clamp(input.steer * limit + (Math.abs(beta) > 0.06 ? caster : 0), -spec.maxSteer, spec.maxSteer);
-  const help = clamp(input.assist ?? 0, 0, 1);
   let wantYaw = 0;
   if (help > 0) {
     // A key is all or nothing, so turn it into a quick hand on a wheel, a little calmer at speed.
     // Nothing here knows where the road goes: with no key held the car runs straight, and only the player turns it.
     const back = input.steer * c.wheel < 0 || Math.abs(input.steer) < Math.abs(c.wheel);
-    const rate = (3 + spec.feel.turn * 0.9) * (back ? 2.2 : 1) * (1 - 0.3 * clamp(speed / 70, 0, 1));
+    const rate = (4.5 + spec.feel.turn * 1.1) * (back ? 2.2 : 1) * (1 - 0.3 * clamp(speed / 70, 0, 1));
     c.wheel += clamp(input.steer - c.wheel, -rate * dt, rate * dt);
     const v = Math.max(c.vf, 1);
     // The tightest turn the tyres can really hold here, downforce included.
-    const most = Math.min((v * Math.tan(spec.maxSteer)) / L, (mu * (GRAVITY + (spec.downforce * v * v) / spec.mass) * 0.93) / v);
+    const most = Math.min((v * Math.tan(spec.maxSteer)) / L, (mu * hold * (GRAVITY + (spec.downforce * v * v) / spec.mass) * 0.93) / v);
     wantYaw = c.wheel * most * (1 - 0.18 * clamp(v / 60, 0, 1));
   }
   if (help > 0 && c.vf > 3) {
     // Point the front tyres at the slip angle that produces that turn. Because it is measured from
     // where the car is really going, a slide is countersteered without the player asking.
-    const share = (c.vf * wantYaw) / (mu * (GRAVITY + (spec.downforce * c.vf * c.vf) / spec.mass));
+    const share = (c.vf * wantYaw) / (mu * hold * (GRAVITY + (spec.downforce * c.vf * c.vf) / spec.mass));
     const point = Math.atan2(c.vl + spec.cgToFront * c.yawRate, c.vf) + slipFor(share) + (wantYaw - c.yawRate) * 0.09;
-    c.steer = damp(c.steer, clamp(lerp(target, point, help), -spec.maxSteer, spec.maxSteer), 16, dt);
+    c.steer = damp(c.steer, clamp(lerp(target, point, help), -spec.maxSteer, spec.maxSteer), 24, dt);
   } else c.steer = damp(c.steer, target, 11, dt);
 
   // --- Pedals. Holding the brake at a standstill selects reverse.
@@ -160,7 +168,7 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   // --- Longitudinal tyre demand per axle.
   const split = spec.drivetrain === 'FWD' ? 1 : spec.drivetrain === 'AWD' ? 0.4 : 0;
   const rolling = c.vf > 0 ? 1 : -1;
-  const engineBrake = throttle < 0.05 && !reverse ? spec.mass * 0.45 : 0;
+  const engineBrake = throttle < 0.05 && !reverse ? spec.mass * (0.45 + 1.6 * help) : 0;
   const brakeForce = brake * spec.brakeG * spec.mass * GRAVITY * (c.offRoad ? 0.7 : 1) + engineBrake;
   const still = Math.abs(c.vf) < 0.3;
   const brakeSign = still ? c.vf / 0.3 : rolling;
@@ -171,7 +179,7 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   let xR = clamp(drive * (1 - split) - brakeForce * 0.38 * brakeSign, -maxR * 0.86, maxR * tc);
   // With help, front tyres that are busy turning are not also asked to pull.
   if (help > 0 && xF > 0 && c.vf > 3) {
-    const turning = clamp((c.vf * Math.abs(wantYaw) * spec.mass) / (mu * (weight + aero)), 0, 1);
+    const turning = clamp((c.vf * Math.abs(wantYaw) * spec.mass) / (mu * hold * (weight + aero)), 0, 1);
     xF = Math.min(xF, maxF * lerp(0.88, 0.9 * Math.sqrt(1 - turning * turning) + 0.05, help));
   }
   const latF = Math.sqrt(Math.max(0, 1 - (xF / maxF) ** 2));
@@ -187,9 +195,12 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   const vRef = Math.max(Math.abs(c.vf), 3.5);
   const front = Math.atan2(c.vl + spec.cgToFront * c.yawRate, vRef) - c.steer * (c.vf < -0.5 ? -1 : 1);
   const rear = Math.atan2(c.vl - spec.cgToRear * c.yawRate, vRef);
-  const yF = -tyre(front) * maxF * Math.max(latF, 0.3);
+  // Real tyres share one budget between braking and turning, so braking in a corner sends the car straight on.
+  // With help the turn comes first: the brakes slow the car and it still goes where it is pointed.
+  const keep = lerp(0.3, 0.92, help);
+  const yF = -tyre(front) * maxF * hold * Math.max(latF, keep);
   // Rear is a touch grippier than the front: the default balance is safe understeer.
-  const yR = -tyre(rear) * maxR * 1.06 * Math.max(latR, 0.3);
+  const yR = -tyre(rear) * maxR * 1.06 * hold * Math.max(latR, input.handbrake ? 0.3 : keep);
   c.slipF = clamp((Math.abs(front) - PEAK_SLIP * 0.9) / 0.16, 0, 1) * clamp(speed / 8, 0, 1);
   c.slipR = clamp((Math.abs(rear) - PEAK_SLIP * 0.9) / 0.16, 0, 1) * clamp(speed / 8, 0, 1);
   if (input.handbrake && speed > 6) c.slipR = Math.max(c.slipR, 0.7);
@@ -198,8 +209,11 @@ export function stepCar(c: CarState, spec: CarSpec, input: CarInput, track: Trac
   const cs = Math.cos(c.steer), sn = Math.sin(c.steer);
   const drag = spec.drag * c.vf * Math.abs(c.vf) + spec.mass * (c.offRoad ? (open ? 0.5 : 0.9) : 0.12) * clamp(c.vf, -1, 1);
   track.ground(c.x, c.z, tp, land);
+  // A hard turn at speed scrubs some of it off, so the car tightens into the corner instead of running wide.
+  const bite = open ? 0 : help * c.wheel ** 4 * clamp((c.vf - 27) / 16, 0, 1);
+  const scrub = spec.mass * SCRUB * bite;
   const slope = -GRAVITY * (land.dx * Math.sin(c.yaw) + land.dz * Math.cos(c.yaw)) * spec.mass;
-  const Ff = xF * cs - yF * sn + xR - drag + (still && brake > 0.1 ? 0 : slope);
+  const Ff = xF * cs - yF * sn + xR - drag - scrub + (still && brake > 0.1 ? 0 : slope);
   const Fl = xF * sn + yF * cs + yR;
   const inertia = spec.mass * spec.cgToFront * spec.cgToRear * 1.12;
   const torque = (yF * cs + xF * sn) * spec.cgToFront - yR * spec.cgToRear;
